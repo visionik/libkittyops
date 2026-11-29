@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "kittyops"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-performance C99 Kitty graphics accelerator (SIMD tile-diff, a=c scroll compose, parallel zlib/libdeflate) for pixcell and Python TUIs."
 readme = "README.md"
 license = { text = "MIT" }

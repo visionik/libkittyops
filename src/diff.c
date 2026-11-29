@@ -3,8 +3,30 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define KOPS_HAVE_NEON 1
-#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#define KOPS_TARGET_AVX2
+#define KOPS_TARGET_SSSE3
+static inline int kops_ctz32(uint32_t v)
+{
+    unsigned long idx = 0;
+    _BitScanForward(&idx, v);
+    return (int)idx;
+}
+static inline int kops_clz32(uint32_t v)
+{
+    unsigned long idx = 0;
+    _BitScanReverse(&idx, v);
+    return 31 - (int)idx;
+}
+#else
+#define KOPS_TARGET_AVX2 __attribute__((target("avx2")))
+#define KOPS_TARGET_SSSE3 __attribute__((target("ssse3")))
+static inline int kops_ctz32(uint32_t v) { return __builtin_ctz(v); }
+static inline int kops_clz32(uint32_t v) { return __builtin_clz(v); }
+#endif
 #define KOPS_HAVE_X86_SIMD 1
 
 static int kops_x86_simd_level(void)
@@ -12,6 +34,31 @@ static int kops_x86_simd_level(void)
     static int cached = -1;
     int lv = cached;
     if (lv < 0) {
+#ifdef _MSC_VER
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, 0);
+        int max_leaf = regs[0];
+        lv = 0;
+        if (max_leaf >= 1) {
+            __cpuid(regs, 1);
+            const bool has_ssse3 = (regs[2] & (1 << 9)) != 0;
+            const bool has_osxsave = (regs[2] & (1 << 27)) != 0;
+            const bool has_avx = (regs[2] & (1 << 28)) != 0;
+            if (has_ssse3) {
+                lv = 1;
+            }
+            if (has_osxsave && has_avx && max_leaf >= 7) {
+                const uint64_t xcr0 = _xgetbv(0);
+                if ((xcr0 & 0x6u) == 0x6u) {
+                    int leaf7[4] = {0, 0, 0, 0};
+                    __cpuidex(leaf7, 7, 0);
+                    if ((leaf7[1] & (1 << 5)) != 0) {
+                        lv = 2;
+                    }
+                }
+            }
+        }
+#else
         if (__builtin_cpu_supports("avx2")) {
             lv = 2;
         } else if (__builtin_cpu_supports("ssse3")) {
@@ -19,12 +66,13 @@ static int kops_x86_simd_level(void)
         } else {
             lv = 0;
         }
+#endif
         cached = lv;
     }
     return lv;
 }
 
-__attribute__((target("avx2")))
+KOPS_TARGET_AVX2
 static bool kops_row_chunk_equal_avx2(const uint8_t *a, const uint8_t *b, size_t bytes)
 {
     size_t i = 0;
@@ -52,7 +100,7 @@ static bool kops_row_chunk_equal_avx2(const uint8_t *a, const uint8_t *b, size_t
     return true;
 }
 
-__attribute__((target("ssse3")))
+KOPS_TARGET_SSSE3
 static bool kops_row_chunk_equal_ssse3(const uint8_t *a, const uint8_t *b, size_t bytes)
 {
     size_t i = 0;
@@ -103,15 +151,15 @@ static inline void kops_x86_rgb4_span(uint32_t diff_mask12, int32_t base_x,
                                       int32_t *sx0, int32_t *sx1)
 {
     if (diff_mask12 != 0u) {
-        const int32_t first = base_x + (__builtin_ctz(diff_mask12) / 3);
-        const int32_t last_byte = 31 - __builtin_clz(diff_mask12);
+        const int32_t first = base_x + (kops_ctz32(diff_mask12) / 3);
+        const int32_t last_byte = 31 - kops_clz32(diff_mask12);
         const int32_t last = base_x + (last_byte / 3) + 1;
         if (first < *sx0) { *sx0 = first; }
         if (last > *sx1) { *sx1 = last; }
     }
 }
 
-__attribute__((target("avx2")))
+KOPS_TARGET_AVX2
 static bool kops_xrgb_row_avx2(const uint8_t *srow, uint8_t *drow, int32_t tw, bool use_rgba,
                                int32_t *out_x, int32_t *sx0, int32_t *sx1)
 {
@@ -154,8 +202,8 @@ static bool kops_xrgb_row_avx2(const uint8_t *srow, uint8_t *drow, int32_t tw, b
             const __m256i dst = _mm256_loadu_si256((const __m256i *)(drow + (size_t)x * 4u));
             const uint32_t diff_m = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(rgba, dst));
             if (diff_m != 0u) {
-                const int32_t first = x + (__builtin_ctz(diff_m) >> 2);
-                const int32_t last = x + 8 - (__builtin_clz(diff_m) >> 2);
+                const int32_t first = x + (kops_ctz32(diff_m) >> 2);
+                const int32_t last = x + 8 - (kops_clz32(diff_m) >> 2);
                 _mm256_storeu_si256((__m256i *)(drow + (size_t)x * 4u), rgba);
                 if (first < *sx0) { *sx0 = first; }
                 if (last > *sx1) { *sx1 = last; }
@@ -168,7 +216,7 @@ static bool kops_xrgb_row_avx2(const uint8_t *srow, uint8_t *drow, int32_t tw, b
     return row_dirty;
 }
 
-__attribute__((target("ssse3")))
+KOPS_TARGET_SSSE3
 static bool kops_xrgb_row_ssse3(const uint8_t *srow, uint8_t *drow, int32_t tw, bool use_rgba,
                                 int32_t *out_x, int32_t *sx0, int32_t *sx1)
 {
@@ -197,8 +245,8 @@ static bool kops_xrgb_row_ssse3(const uint8_t *srow, uint8_t *drow, int32_t tw, 
             const __m128i dst = _mm_loadu_si128((const __m128i *)(drow + (size_t)x * 4u));
             const uint32_t diff_m = (uint32_t)(~_mm_movemask_epi8(_mm_cmpeq_epi8(rgba, dst))) & 0xFFFFu;
             if (diff_m != 0u) {
-                const int32_t first = x + (__builtin_ctz(diff_m) >> 2);
-                const int32_t last = x + ((31 - __builtin_clz(diff_m)) >> 2) + 1;
+                const int32_t first = x + (kops_ctz32(diff_m) >> 2);
+                const int32_t last = x + ((31 - kops_clz32(diff_m)) >> 2) + 1;
                 _mm_storeu_si128((__m128i *)(drow + (size_t)x * 4u), rgba);
                 if (first < *sx0) { *sx0 = first; }
                 if (last > *sx1) { *sx1 = last; }

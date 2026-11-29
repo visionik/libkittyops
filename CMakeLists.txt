@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libkittyops VERSION 0.1.0 LANGUAGES C)
+project(libkittyops VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -14,13 +14,15 @@ option(KITTYOPS_USE_ZLIB_NG "Prefer zlib-ng if found" ON)
 option(KITTYOPS_USE_ISAL "Use Intel ISA-L if found" ON)
 option(KITTYOPS_PREFER_STATIC_DEPS "Prefer static archives for optional compression deps (relocatable builds)" OFF)
 option(KITTYOPS_PYTHON_WHEEL "Build single unversioned shared lib installed into kittyops/ Python package" OFF)
+option(KITTYOPS_FETCH_DEPS "Fetch static zlib/libdeflate via FetchContent when not found locally" OFF)
 
 include(GNUInstallDirs)
+include(FetchContent)
 find_package(Threads REQUIRED)
 
 # Compression backend detection:
 # 1. Streaming zlib backend (for parallel multi-slice deflate):
-#    prefer zlib-ng if available, else system zlib.
+#    prefer zlib-ng if available, else system zlib, else FetchContent static zlib (Windows).
 set(KOPS_ZLIB_LIBS "")
 set(KOPS_DEFS "")
 set(KOPS_INC_DIRS "")
@@ -37,9 +39,28 @@ if(KITTYOPS_USE_ZLIB_NG)
 endif()
 
 if(NOT KOPS_ZLIB_LIBS)
-  find_package(ZLIB REQUIRED)
-  message(STATUS "libkittyops: using system zlib (${ZLIB_LIBRARIES})")
-  list(APPEND KOPS_ZLIB_LIBS ZLIB::ZLIB)
+  find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)
+    message(STATUS "libkittyops: using system zlib (${ZLIB_LIBRARIES})")
+    list(APPEND KOPS_ZLIB_LIBS ZLIB::ZLIB)
+  elseif(WIN32 OR KITTYOPS_FETCH_DEPS)
+    message(STATUS "libkittyops: fetching static zlib v1.3.1 via FetchContent")
+    set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      kops_zlib
+      GIT_REPOSITORY https://github.com/madler/zlib.git
+      GIT_TAG v1.3.1
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(kops_zlib)
+    set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    list(APPEND KOPS_INC_DIRS "${kops_zlib_SOURCE_DIR}" "${kops_zlib_BINARY_DIR}")
+    list(APPEND KOPS_ZLIB_LIBS zlibstatic)
+  else()
+    find_package(ZLIB REQUIRED)
+    list(APPEND KOPS_ZLIB_LIBS ZLIB::ZLIB)
+  endif()
 endif()
 
 # 2. Fast single-block libdeflate (for small/medium rects < 224 KB and multi-rect parallel workers)
@@ -55,6 +76,24 @@ if(KITTYOPS_USE_LIBDEFLATE)
     list(APPEND KOPS_DEFS KOPS_HAVE_LIBDEFLATE=1)
     list(APPEND KOPS_INC_DIRS "${LIBDEFLATE_INCLUDE_DIR}")
     list(APPEND KOPS_ZLIB_LIBS "${LIBDEFLATE_LIBRARY}")
+  elseif(WIN32 OR KITTYOPS_FETCH_DEPS)
+    message(STATUS "libkittyops: fetching static libdeflate v1.23 via FetchContent")
+    set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+    set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
+    set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
+    set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LIBDEFLATE_USE_SHARED_LIB OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      kops_libdeflate
+      GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
+      GIT_TAG v1.23
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(kops_libdeflate)
+    set_target_properties(libdeflate_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    list(APPEND KOPS_DEFS KOPS_HAVE_LIBDEFLATE=1)
+    list(APPEND KOPS_INC_DIRS "${kops_libdeflate_SOURCE_DIR}")
+    list(APPEND KOPS_ZLIB_LIBS libdeflate_static)
   endif()
 endif()
 
@@ -90,7 +129,9 @@ function(kops_configure_target tgt)
   )
   target_compile_definitions(${tgt} PRIVATE ${KOPS_DEFS})
   target_link_libraries(${tgt} PRIVATE ${KOPS_ZLIB_LIBS} Threads::Threads)
-  if(NOT MSVC)
+  if(MSVC)
+    target_compile_options(${tgt} PRIVATE /W3 /D_CRT_SECURE_NO_WARNINGS)
+  else()
     target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
   endif()
   if(UNIX AND NOT APPLE)
@@ -111,12 +152,14 @@ if(KITTYOPS_BUILD_SHARED)
     set_target_properties(kittyops PROPERTIES
       C_VISIBILITY_PRESET default
       INSTALL_NAME_DIR "@loader_path"
+      WINDOWS_EXPORT_ALL_SYMBOLS ON
     )
   else()
     set_target_properties(kittyops PROPERTIES
       VERSION ${PROJECT_VERSION}
       SOVERSION 0
       C_VISIBILITY_PRESET default
+      WINDOWS_EXPORT_ALL_SYMBOLS ON
     )
   endif()
   kops_configure_target(kittyops)

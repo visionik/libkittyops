@@ -1,9 +1,11 @@
 #include "kops_internal.h"
 
-#include <fcntl.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 static const char kops_b64_table[65] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -224,6 +226,19 @@ size_t kops_emit_shm_transmit(char *dst, size_t dst_cap,
                               const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
                               bool place_now, int32_t place_cols, int32_t place_rows)
 {
+#ifdef _WIN32
+    (void)dst;
+    (void)dst_cap;
+    (void)image_id;
+    (void)pixels;
+    (void)w;
+    (void)h;
+    (void)bpp;
+    (void)place_now;
+    (void)place_cols;
+    (void)place_rows;
+    return 0;
+#else
     static uint32_t seq = 1u;
     char name[64];
     char b64_name[128];
@@ -283,4 +298,5 @@ size_t kops_emit_shm_transmit(char *dst, size_t dst_cap,
         return 0;
     }
     return (size_t)n;
+#endif
 }

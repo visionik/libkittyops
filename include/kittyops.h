@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 #define KOPS_VERSION_MAJOR 0
-#define KOPS_VERSION_MINOR 1
+#define KOPS_VERSION_MINOR 2
 #define KOPS_VERSION_PATCH 0
 
 /* Maximum rects handled in a single parallel multi-rect batch. */
