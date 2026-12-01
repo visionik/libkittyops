@@ -117,7 +117,9 @@ bool kops_union_rects(int32_t fb_w, int32_t fb_h,
 float kops_coverage_ratio(int32_t fb_w, int32_t fb_h, const kops_rect *r);
 
 /*
- * Merge overlapping/near rects within gap_px. If max_bloat_px > 0 and the
+ * Merge overlapping/near rects within gap_px, then reduce to <= max_out using
+ * agglomerative minimum-dead-pixel-bloat clustering (avoiding single-bbox
+ * collapse on sparse multi-cluster scenes). If max_bloat_px > 0 and the
  * coalesced total area exceeds raw area + max_bloat_px, copies the clipped
  * input rects unchanged (up to max_out) instead.
  */
@@ -154,6 +156,20 @@ kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t 
                                              int32_t tile, float cover_limit,
                                              kops_rect *rects_out, int32_t max_rects,
                                              int32_t *out_count, kops_rect *bbox_out);
+
+/*
+ * ROI-scoped variant of kops_convert_xrgb_and_diff: scans and converts only
+ * tiles inside roi (pass NULL for full frame), returning framebuffer-space
+ * dirty rects clustered to <= max_rects. cover_limit is evaluated against the
+ * full framebuffer area (fb_w * fb_h).
+ */
+kops_diff_outcome kops_convert_xrgb_and_diff_roi(const uint8_t *src_pixels, int32_t src_pitch,
+                                                 uint8_t *scratch_rgb,
+                                                 int32_t fb_w, int32_t fb_h, bool use_rgba,
+                                                 const kops_rect *roi,
+                                                 int32_t tile, float cover_limit,
+                                                 kops_rect *rects_out, int32_t max_rects,
+                                                 int32_t *out_count, kops_rect *bbox_out);
 
 /* --------------------------------------------------------------------------
  * Scroll detection & shifted diff (for a=c ping-pong scrolling)

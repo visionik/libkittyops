@@ -741,6 +741,103 @@ static void test_adversarial_boundaries(void)
     }
 }
 
+static void test_min_bloat_clustering_and_roi_diff(void)
+{
+    /* 1. Two distant sparse bursts (> 64 and > 256 rects) must cluster cleanly
+     *    without collapsing into one giant bounding box, and cover 100% of inputs. */
+    kops_rect sparks[300];
+    kops_rect out[16];
+    int32_t i, j, cn;
+    size_t total_px = 0;
+    for (i = 0; i < 150; ++i) {
+        sparks[i].x = 80 + (i % 15) * 14;
+        sparks[i].y = 80 + (i / 15) * 14;
+        sparks[i].w = 6;
+        sparks[i].h = 6;
+    }
+    for (i = 0; i < 150; ++i) {
+        sparks[150 + i].x = 640 + (i % 15) * 14;
+        sparks[150 + i].y = 700 + (i / 15) * 14;
+        sparks[150 + i].w = 6;
+        sparks[150 + i].h = 6;
+    }
+    cn = kops_coalesce_rects(960, 1080, sparks, 300, 4, 0u, out, 14);
+    check(cn >= 2 && cn <= 14, "min-bloat clustering keeps disjoint bursts separate");
+    for (j = 0; j < cn; ++j) {
+        total_px += (size_t)out[j].w * (size_t)out[j].h;
+    }
+    /* Single union bbox would be ~770x760 = 585,200 px; two bursts are ~90,000 px. */
+    check(total_px < 200000u, "min-bloat clustering avoids single-bbox explosion");
+    for (i = 0; i < 300; ++i) {
+        bool covered = false;
+        for (j = 0; j < cn; ++j) {
+            if (sparks[i].x >= out[j].x &&
+                sparks[i].y >= out[j].y &&
+                sparks[i].x + sparks[i].w <= out[j].x + out[j].w &&
+                sparks[i].y + sparks[i].h <= out[j].y + out[j].h) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            check(false, "every spark covered after >256 overflow clustering");
+            break;
+        }
+    }
+
+    /* 2. ROI-scoped kops_convert_xrgb_and_diff_roi: 100 sparse dots inside a
+     *    600x800 ROI on a 949x1080 surface must carve tight clusters in FB coords
+     *    and never touch scratch pixels outside the ROI. */
+    {
+        const int32_t W = 949, H = 1080;
+        const size_t xrgb_sz = (size_t)W * (size_t)H * 4u;
+        const size_t rgb_sz = (size_t)W * (size_t)H * 3u;
+        uint8_t *src = (uint8_t *)calloc(1, xrgb_sz);
+        uint8_t *scratch = (uint8_t *)calloc(1, rgb_sz);
+        kops_rect roi = { 100, 120, 660, 820 };
+        kops_rect drects[14];
+        kops_rect bbox;
+        int32_t dn = 0;
+        kops_diff_outcome oc;
+        check(src != NULL && scratch != NULL, "alloc ROI diff test buffers");
+        if (src && scratch) {
+            /* Mark a pixel OUTSIDE roi in src so we verify ROI does not scan/write it */
+            src[(size_t)(10 * W + 10) * 4u + 2u] = 0xABu;
+            /* Place 80 sparse 4x4 sparks in two distant clusters inside roi (> 64 spans!) */
+            for (i = 0; i < 40; ++i) {
+                int32_t sx = 120 + (i % 8) * 35;
+                int32_t sy = 140 + (i / 8) * 35;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 2u] = 0xFFu;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 1u] = 0x80u;
+            }
+            for (i = 0; i < 40; ++i) {
+                int32_t sx = 460 + (i % 8) * 35;
+                int32_t sy = 680 + (i / 8) * 35;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 0u] = 0xFFu;
+            }
+            oc = kops_convert_xrgb_and_diff_roi(src, W * 4, scratch, W, H, false,
+                                                &roi, 32, 0.45f, drects, 14, &dn, &bbox);
+            check(oc == KOPS_DIFF_RECT, "ROI sparse dots return KOPS_DIFF_RECT");
+            check(dn >= 2 && dn <= 14, "ROI diff produces 2..14 tight clusters");
+            check(scratch[(size_t)(10 * W + 10) * 3u + 0u] == 0u, "pixel outside ROI untouched");
+            check(scratch[(size_t)(140 * W + 120) * 3u + 0u] == 0xFFu, "pixel inside ROI converted");
+            {
+                size_t area_sum = 0;
+                for (j = 0; j < dn; ++j) {
+                    check(drects[j].x >= roi.x && drects[j].y >= roi.y &&
+                          drects[j].x + drects[j].w <= roi.x + roi.w &&
+                          drects[j].y + drects[j].h <= roi.y + roi.h,
+                          "ROI output rects stay in FB-space ROI bounds");
+                    area_sum += (size_t)drects[j].w * (size_t)drects[j].h;
+                }
+                check(area_sum < 180000u, "ROI diff area far smaller than 660x820 ROI");
+            }
+        }
+        free(src);
+        free(scratch);
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
@@ -748,6 +845,7 @@ int main(void)
     test_adversarial_boundaries();
     test_rect_and_coalesce();
     test_tile_diff_and_xrgb();
+    test_min_bloat_clustering_and_roi_diff();
     test_compress_roundtrip();
     test_scroll_and_compose_pipeline();
     test_sparse_dark_chart_scroll();
