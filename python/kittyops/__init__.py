@@ -15,6 +15,7 @@ KOPS_MODE_AF_MULTI = 2
 KOPS_MODE_SCROLL_COMPOSE = 3
 KOPS_MODE_FULL_DIRECT = 4
 KOPS_MODE_FULL_SHM = 5
+KOPS_MODE_Z_PATCH = 6
 
 
 class _KopsCaps(ctypes.Structure):
@@ -33,7 +34,59 @@ class _KopsCaps(ctypes.Structure):
         ("coalesce_gap", ctypes.c_int32),
         ("coalesce_max_bloat", ctypes.c_size_t),
         ("zlib_level", ctypes.c_int32),
+        ("temp_file", ctypes.c_bool),
+        ("transient_images", ctypes.c_bool),
+        ("tmux_passthrough", ctypes.c_bool),
+        ("z_index_patches", ctypes.c_bool),
+        ("deletes_before_replace", ctypes.c_bool),
+        ("cell_w", ctypes.c_int32),
+        ("cell_h", ctypes.c_int32),
     ]
+
+
+class _KopsRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int32),
+        ("y", ctypes.c_int32),
+        ("w", ctypes.c_int32),
+        ("h", ctypes.c_int32),
+    ]
+
+
+class _KopsStripeCfg(ctypes.Structure):
+    _fields_ = [
+        ("viewport", _KopsRect),
+        ("cell_w", ctypes.c_int32),
+        ("cell_h", ctypes.c_int32),
+        ("stripe_px", ctypes.c_int32),
+        ("keep_screens", ctypes.c_int32),
+        ("hidden_budget_bytes", ctypes.c_size_t),
+        ("base_image_id", ctypes.c_uint32),
+        ("z_index", ctypes.c_int32),
+        ("bpp", ctypes.c_int32),
+    ]
+
+
+class _KopsStripeStats(ctypes.Structure):
+    _fields_ = [
+        ("visible_stripes", ctypes.c_int32),
+        ("uploaded_stripes", ctypes.c_int32),
+        ("repositioned_stripes", ctypes.c_int32),
+        ("evicted_stripes", ctypes.c_int32),
+        ("raw_bytes", ctypes.c_size_t),
+        ("wire_bytes", ctypes.c_size_t),
+    ]
+
+
+_STRIPE_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_bool,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+)
 
 
 class _KopsStats(ctypes.Structure):
@@ -70,6 +123,13 @@ class Caps:
     coalesce_gap: int = 2
     coalesce_max_bloat: int = 65536
     zlib_level: int = 3
+    temp_file: bool = False
+    transient_images: bool = False
+    tmux_passthrough: bool = False
+    z_index_patches: bool = False
+    deletes_before_replace: bool = False
+    cell_w: int = 0
+    cell_h: int = 0
 
     def _to_c(self) -> _KopsCaps:
         return _KopsCaps(
@@ -87,6 +147,13 @@ class Caps:
             coalesce_gap=self.coalesce_gap,
             coalesce_max_bloat=self.coalesce_max_bloat,
             zlib_level=self.zlib_level,
+            temp_file=self.temp_file,
+            transient_images=self.transient_images,
+            tmux_passthrough=self.tmux_passthrough,
+            z_index_patches=self.z_index_patches,
+            deletes_before_replace=self.deletes_before_replace,
+            cell_w=self.cell_w,
+            cell_h=self.cell_h,
         )
 
 
@@ -155,6 +222,41 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(_KopsStats),
     ]
     lib.kops_encode_frame.restype = ctypes.c_bool
+
+    lib.kops_stripe_layer_create.argtypes = [ctypes.POINTER(_KopsStripeCfg)]
+    lib.kops_stripe_layer_create.restype = ctypes.c_void_p
+
+    lib.kops_stripe_layer_destroy.argtypes = [ctypes.c_void_p]
+    lib.kops_stripe_layer_destroy.restype = None
+
+    lib.kops_stripe_layer_invalidate_all.argtypes = [ctypes.c_void_p]
+    lib.kops_stripe_layer_invalidate_all.restype = None
+
+    lib.kops_stripe_layer_invalidate_range.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+    lib.kops_stripe_layer_invalidate_range.restype = None
+
+    lib.kops_stripe_layer_clear.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_KopsCaps),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.kops_stripe_layer_clear.restype = ctypes.c_bool
+
+    lib.kops_stripe_layer_present.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        _STRIPE_CB_TYPE,
+        ctypes.c_void_p,
+        ctypes.POINTER(_KopsCaps),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(_KopsStripeStats),
+    ]
+    lib.kops_stripe_layer_present.restype = ctypes.c_bool
 
 
 _LIB: ctypes.CDLL | None = None
@@ -259,3 +361,139 @@ class Encoder:
             mode=st.mode,
         )
         return raw_apc, stats
+
+
+@dataclass(frozen=True)
+class StripeStats:
+    visible_stripes: int
+    uploaded_stripes: int
+    repositioned_stripes: int
+    evicted_stripes: int
+    raw_bytes: int
+    wire_bytes: int
+
+
+class StripeLayer:
+    """Placement-repositioned scroll-stripe layer (a=t + cropped a=p + LRU off-screen cache)."""
+
+    def __init__(
+        self,
+        viewport: tuple[int, int, int, int],
+        cell_size: tuple[int, int],
+        stripe_px: int = 128,
+        keep_screens: int = 3,
+        hidden_budget_bytes: int = 64 * 1024 * 1024,
+        base_image_id: int = 1_000_000,
+        z_index: int = 0,
+        bpp: int = 4,
+    ) -> None:
+        self._lib = _lib()
+        self._bpp = bpp
+        cfg = _KopsStripeCfg(
+            viewport=_KopsRect(viewport[0], viewport[1], viewport[2], viewport[3]),
+            cell_w=cell_size[0],
+            cell_h=cell_size[1],
+            stripe_px=stripe_px,
+            keep_screens=keep_screens,
+            hidden_budget_bytes=hidden_budget_bytes,
+            base_image_id=base_image_id,
+            z_index=z_index,
+            bpp=bpp,
+        )
+        ptr = self._lib.kops_stripe_layer_create(ctypes.byref(cfg))
+        if not ptr:
+            raise ValueError("kops_stripe_layer_create failed")
+        self._ptr: int | None = ptr
+
+    def close(self) -> None:
+        if self._ptr:
+            self._lib.kops_stripe_layer_destroy(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "StripeLayer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def invalidate_all(self) -> None:
+        if self._ptr:
+            self._lib.kops_stripe_layer_invalidate_all(self._ptr)
+
+    def invalidate_range(self, doc_y0: int, doc_y1: int) -> None:
+        if self._ptr:
+            self._lib.kops_stripe_layer_invalidate_range(self._ptr, doc_y0, doc_y1)
+
+    def clear(self, encoder: Encoder, caps: Caps | None = None) -> bytes:
+        if not self._ptr or not encoder._ptr:
+            raise RuntimeError("StripeLayer or Encoder is closed")
+        c_caps = (caps or Caps())._to_c()
+        out_ptr = ctypes.c_char_p()
+        out_len = ctypes.c_size_t(0)
+        ok = self._lib.kops_stripe_layer_clear(
+            self._ptr, encoder._ptr, ctypes.byref(c_caps),
+            ctypes.byref(out_ptr), ctypes.byref(out_len),
+        )
+        if not ok:
+            raise RuntimeError("kops_stripe_layer_clear failed")
+        return ctypes.string_at(out_ptr, out_len.value) if out_len.value else b""
+
+    def present(
+        self,
+        encoder: Encoder,
+        scroll_y: int,
+        doc_h: int,
+        render_stripe: Any,
+        caps: Caps | None = None,
+    ) -> tuple[bytes, StripeStats]:
+        """Present scrollable document; render_stripe(stripe_idx, doc_y0, w, h) -> bytes."""
+        if not self._ptr or not encoder._ptr:
+            raise RuntimeError("StripeLayer or Encoder is closed")
+        bpp = self._bpp
+        cb_err: list[Exception] = []
+
+        def _cb(stripe_idx: int, doc_y0: int, w: int, h: int, dst_ptr: int, _ud: int) -> bool:
+            try:
+                raw = render_stripe(stripe_idx, doc_y0, w, h)
+                need = w * h * bpp
+                if len(raw) != need:
+                    raise ValueError(f"stripe callback returned {len(raw)} bytes, expected {need}")
+                ctypes.memmove(dst_ptr, raw, need)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                cb_err.append(exc)
+                return False
+
+        c_cb = _STRIPE_CB_TYPE(_cb)
+        c_caps = (caps or Caps())._to_c()
+        out_ptr = ctypes.c_char_p()
+        out_len = ctypes.c_size_t(0)
+        st = _KopsStripeStats()
+        ok = self._lib.kops_stripe_layer_present(
+            self._ptr,
+            encoder._ptr,
+            scroll_y,
+            doc_h,
+            c_cb,
+            None,
+            ctypes.byref(c_caps),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            ctypes.byref(st),
+        )
+        if cb_err:
+            raise cb_err[0]
+        if not ok:
+            raise RuntimeError("kops_stripe_layer_present failed")
+        apc = ctypes.string_at(out_ptr, out_len.value) if out_len.value else b""
+        return apc, StripeStats(
+            visible_stripes=st.visible_stripes,
+            uploaded_stripes=st.uploaded_stripes,
+            repositioned_stripes=st.repositioned_stripes,
+            evicted_stripes=st.evicted_stripes,
+            raw_bytes=st.raw_bytes,
+            wire_bytes=st.wire_bytes,
+        )

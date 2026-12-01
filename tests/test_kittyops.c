@@ -413,6 +413,222 @@ static void test_sparse_dark_chart_scroll(void)
     kops_encoder_destroy(enc);
 }
 
+static void test_phase2_transport_tmux_and_inplace_scroll(void)
+{
+    /* 1. tmux DCS passthrough wrapper */
+    {
+        const char *apc = "\x1b_Gi=1,a=d,d=I,q=2\x1b\\";
+        char wrapped[128];
+        size_t n = kops_wrap_tmux_dcs(apc, strlen(apc), wrapped, sizeof(wrapped));
+        check(n > 0, "tmux wrap succeeds");
+        check(strcmp(wrapped, "\x1bPtmux;\x1b\x1b_Gi=1,a=d,d=I,q=2\x1b\x1b\\\x1b\\") == 0,
+              "tmux wrap doubles ESC and frames DCS");
+    }
+
+    /* 2. Single-frame disjoint-strip a=c in kops_encode_frame (1-frame fits, 2-frame exceeds cap) */
+    {
+        const int32_t w = 640, h = 480;
+        const size_t len = (size_t)w * (size_t)h * 3u;
+        uint8_t *f0 = (uint8_t *)malloc(len);
+        uint8_t *f1 = (uint8_t *)malloc(len);
+        kops_encoder *enc = kops_encoder_create(3);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stats st;
+
+        fill_pattern(f0, w, h, 3, 0, 0);
+        fill_pattern(f1, w, h, 3, -8, 0);
+        kops_caps_default(&caps);
+        /* 1 frame RGBA = 1.23 MB, 2 frames = 2.46 MB -> cap at 1.8 MB forces 1-frame A=C 1F! */
+        caps.storage_bytes = 1800000u;
+
+        check(kops_encode_frame(enc, 55, NULL, f0, w, h, 3, &caps, &apc, &apc_len, &st), "1F full");
+        check(kops_encode_frame(enc, 55, f0, f1, w, h, 3, &caps, &apc, &apc_len, &st), "1F scroll");
+        check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "1F scroll uses SCROLL_COMPOSE");
+        check_int(st.scroll_dx, -8, "1F scroll dx == -8");
+        check(strstr(apc, "\x1b_Ga=c,i=55,r=1,c=1,") != NULL, "1F scroll uses r=1,c=1 in-place strips");
+        check(strstr(apc, "\x1b_Ga=a,") == NULL, "1F scroll emits no a=a frame flip");
+        check(st.raw_bytes < len / 8u, "1F scroll uploads only newly exposed edge");
+
+        /* tmux passthrough + transient N=1 + single-rect coalesce on multi-box dirty */
+        {
+            uint8_t *b0 = (uint8_t *)calloc(len, 1);
+            uint8_t *b1 = (uint8_t *)calloc(len, 1);
+            draw_box(b1, w, h, 3, 16, 16, 20, 20, 250, 40, 40);
+            draw_box(b1, w, h, 3, 500, 360, 20, 20, 40, 250, 40);
+            kops_caps_default(&caps);
+            caps.tmux_passthrough = true;
+            caps.transient_images = true;
+            caps.deletes_before_replace = true;
+            kops_encoder_reset(enc);
+            check(kops_encode_frame(enc, 56, NULL, b0, w, h, 3, &caps, &apc, &apc_len, &st), "tmux full");
+            check(strstr(apc, "\x1bPtmux;") != NULL, "tmux full wrapped in DCS");
+            check(strstr(apc, ",N=1,") != NULL, "transient N=1 key present");
+            check(kops_encode_frame(enc, 56, b0, b1, w, h, 3, &caps, &apc, &apc_len, &st), "tmux dirty");
+            check_int(st.rect_count, 1, "tmux coalesces multi-rect a=f to 1 edit");
+            check(strstr(apc, "\x1bPtmux;") != NULL, "tmux dirty wrapped in DCS");
+            free(b0);
+            free(b1);
+        }
+
+        free(f0);
+        free(f1);
+        kops_encoder_destroy(enc);
+    }
+
+    /* 3. Pre-faulted SHM pool + temp-file t=t transmit (POSIX) */
+#ifndef _WIN32
+    {
+        kops_shm_pool *pool = kops_shm_pool_create();
+        kops_shm_region reg;
+        uint8_t px[64 * 64 * 3];
+        char apc[512];
+        size_t n;
+        memset(px, 0x5A, sizeof(px));
+        check(pool != NULL, "shm pool create");
+        if (kops_shm_pool_acquire(pool, sizeof(px), &reg)) {
+            check(reg.data != NULL && reg.len >= sizeof(px), "shm pool region valid");
+            kops_shm_region_abort(&reg);
+        }
+        kops_shm_pool_destroy(pool);
+
+        n = kops_emit_temp_file_transmit(apc, sizeof(apc), 88, px, 64, 64, 3, true, 0, 0, true);
+        check(n > 0, "t=t temp file transmit succeeds");
+        check(strstr(apc, ",t=t,") != NULL, "t=t medium key present");
+        check(strstr(apc, ",N=1,") != NULL, "t=t transient N=1 present");
+    }
+#endif
+}
+
+static bool test_stripe_cb(int64_t stripe_idx, int64_t doc_y0, int32_t w, int32_t h,
+                           uint8_t *dst_pixels, void *userdata)
+{
+    int32_t *calls = (int32_t *)userdata;
+    const size_t n = (size_t)w * (size_t)h * 4u;
+    (void)doc_y0;
+    (*calls)++;
+    memset(dst_pixels, (int)((stripe_idx * 37 + 19) & 0xFF), n);
+    return true;
+}
+
+static void test_phase3_stripes_and_zpatches(void)
+{
+    /* 1. Placement-repositioned scroll-stripe layer (cache hit on scroll-back + Rex keep_screens=0 eviction) */
+    {
+        kops_stripe_cfg cfg;
+        kops_stripe_layer *layer;
+        kops_encoder *enc = kops_encoder_create(3);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stripe_stats st;
+        int32_t render_calls = 0;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.viewport = (kops_rect){ 20, 40, 640, 384 }; /* 3 full 128px stripes */
+        cfg.cell_w = 10;
+        cfg.cell_h = 20;
+        cfg.stripe_px = 128;
+        cfg.keep_screens = 2;
+        cfg.bpp = 4;
+
+        kops_caps_default(&caps);
+        caps.shm = false;
+        layer = kops_stripe_layer_create(&cfg);
+        check(layer != NULL, "stripe layer create");
+
+        /* Initial draw at scroll_y = 0 -> uploads 3 stripes (0, 1, 2) */
+        check(kops_stripe_layer_present(layer, enc, 0, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "stripe initial present");
+        check_int(st.visible_stripes, 3, "initial visible == 3");
+        check_int(st.uploaded_stripes, 3, "initial uploaded == 3");
+        check_int(render_calls, 3, "render_cb called 3 times");
+        check(strstr(apc, "\x1b_Ga=p,i=1000000,p=1,C=1,w=640,h=128") != NULL, "stripe 0 placed");
+
+        /* Identical scroll_y = 0 -> 0 uploads, 0 repositions */
+        check(kops_stripe_layer_present(layer, enc, 0, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "stripe idle present");
+        check_int(st.uploaded_stripes, 0, "idle uploaded == 0");
+        check_int(st.repositioned_stripes, 0, "idle repositioned == 0");
+        check_int((int64_t)apc_len, 0, "idle emits 0 wire bytes");
+
+        /* Scroll down 192 px -> visible stripes 1, 2, 3, 4 (only 3 & 4 uploaded; 0 unplaced via d=i, kept cached!) */
+        check(kops_stripe_layer_present(layer, enc, 192, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "stripe scroll down");
+        check_int(st.visible_stripes, 4, "scroll down visible == 4");
+        check_int(st.uploaded_stripes, 2, "scroll down uploads only 2 new stripes");
+        check_int(st.evicted_stripes, 0, "keep_screens=2 keeps stripe 0 cached");
+        check(strstr(apc, "a=d,d=i,i=1000000,p=1") != NULL, "stripe 0 unplaced via d=i");
+        check(strstr(apc, ",y=64,w=640,h=64") != NULL, "top stripe cropped y=64,h=64");
+
+        /* Scroll back up to 0 -> 0 uploads (stripe 0 was cached in terminal RAM!) */
+        check(kops_stripe_layer_present(layer, enc, 0, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "stripe scroll back");
+        check_int(st.uploaded_stripes, 0, "scroll back uploads 0 stripes (100% cache hit)");
+        check_int(st.raw_bytes, 0, "scroll back raw_bytes == 0");
+
+        /* Clear deletes all resident stripes */
+        check(kops_stripe_layer_clear(layer, enc, &caps, &apc, &apc_len), "stripe clear");
+        check(strstr(apc, "a=d,d=I,i=1000000") != NULL, "clear deletes image IDs");
+        kops_stripe_layer_destroy(layer);
+
+        /* Rex profile (keep_screens = 0) immediately evicts off-screen stripes */
+        cfg.keep_screens = 0;
+        layer = kops_stripe_layer_create(&cfg);
+        check(kops_stripe_layer_present(layer, enc, 0, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "rex stripe draw 0");
+        check(kops_stripe_layer_present(layer, enc, 256, 2048, test_stripe_cb, &render_calls,
+                                        &caps, &apc, &apc_len, &st), "rex stripe scroll 256");
+        check_int(st.evicted_stripes, 2, "keep_screens=0 immediately evicts stripes 0 & 1");
+        kops_stripe_layer_destroy(layer);
+        kops_encoder_destroy(enc);
+    }
+
+    /* 2. Z-stacked a=T patch fallback (Ghostty 1.2-1.3 / WezTerm where frame_edit == false) */
+    {
+        const int32_t w = 320, h = 240;
+        const size_t len = (size_t)w * (size_t)h * 3u;
+        uint8_t *f0 = (uint8_t *)calloc(len, 1);
+        uint8_t *f1 = (uint8_t *)calloc(len, 1);
+        uint8_t *f2 = (uint8_t *)calloc(len, 1);
+        kops_encoder *enc = kops_encoder_create(3);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stats st;
+
+        kops_caps_default(&caps);
+        caps.frame_edit = false;
+        caps.z_index_patches = true;
+        caps.deletes_before_replace = true;
+        caps.cell_w = 10;
+        caps.cell_h = 20;
+
+        check(kops_encode_frame(enc, 10, NULL, f0, w, h, 3, &caps, &apc, &apc_len, &st), "zpatch full");
+        check_int((int)st.mode, (int)KOPS_MODE_FULL_DIRECT, "zpatch initial full");
+
+        draw_box(f1, w, h, 3, 25, 45, 30, 20, 220, 80, 30);
+        check(kops_encode_frame(enc, 10, f0, f1, w, h, 3, &caps, &apc, &apc_len, &st), "zpatch delta 1");
+        check_int((int)st.mode, (int)KOPS_MODE_Z_PATCH, "zpatch mode KOPS_MODE_Z_PATCH");
+        check(strstr(apc, ",i=1010,") != NULL, "zpatch allocates pool ID 1010");
+        check(strstr(apc, ",X=5,Y=5,z=2,") != NULL, "zpatch exact sub-cell offset and z=2");
+
+        /* Larger box covering the previous box must reuse ID 1010 at z=3 */
+        memcpy(f2, f1, len);
+        draw_box(f2, w, h, 3, 20, 40, 44, 34, 30, 180, 220);
+        check(kops_encode_frame(enc, 10, f1, f2, w, h, 3, &caps, &apc, &apc_len, &st), "zpatch cover reuse");
+        check_int((int)st.mode, (int)KOPS_MODE_Z_PATCH, "zpatch reuse stays Z_PATCH");
+        check(strstr(apc, ",i=1010,") != NULL, "zpatch reuses covered ID 1010");
+        check(strstr(apc, ",z=3,") != NULL, "zpatch increments z=3");
+
+        free(f0);
+        free(f1);
+        free(f2);
+        kops_encoder_destroy(enc);
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
@@ -421,6 +637,8 @@ int main(void)
     test_compress_roundtrip();
     test_scroll_and_compose_pipeline();
     test_sparse_dark_chart_scroll();
+    test_phase2_transport_tmux_and_inplace_scroll();
+    test_phase3_stripes_and_zpatches();
     if (failures > 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

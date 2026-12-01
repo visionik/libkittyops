@@ -77,6 +77,14 @@ typedef struct kops_mr_slot {
     bool zs_init;
 } kops_mr_slot;
 
+#define KOPS_ZPATCH_POOL 64
+
+typedef struct kops_zpatch_entry {
+    uint32_t image_id;
+    kops_rect rect;
+    int32_t z;
+} kops_zpatch_entry;
+
 struct kops_encoder {
     int32_t zlib_level;
     int max_slices;
@@ -102,6 +110,12 @@ struct kops_encoder {
     char *out_buf;
     size_t out_cap;
     size_t out_len;
+    char *wrap_buf;
+    size_t wrap_cap;
+
+    /* Lazily-created background pre-faulted POSIX SHM pool */
+    kops_shm_pool *shm_pool;
+    bool shm_pool_tried;
 
     /* Parallel multi-rect worker slots */
     kops_mr_slot mr[KOPS_MAX_RECTS];
@@ -113,12 +127,18 @@ struct kops_encoder {
     uint32_t active_frame; /* 1 or 2 */
     bool frame2_created;
     int32_t scroll_miss_streak; /* adaptive backoff on non-scrolling video/3D streams */
+
+    /* Stateful z-stacked a=T patch pool (used when !frame_edit && z_index_patches) */
+    kops_zpatch_entry zpatches[KOPS_ZPATCH_POOL];
+    int32_t n_zpatches;
+    int32_t next_z;
 };
 
 uint8_t *kops_ensure_z_buf(kops_encoder *enc, size_t need);
 uint8_t *kops_ensure_pack_buf(kops_encoder *enc, size_t need);
 char *kops_ensure_out_buf(kops_encoder *enc, size_t need);
 bool kops_out_append(kops_encoder *enc, const void *data, size_t len);
+bool kops_out_wrap_tmux(kops_encoder *enc);
 
 /* Internal APC builders writing into enc->out_buf */
 bool kops_append_apc_chunked(kops_encoder *enc,

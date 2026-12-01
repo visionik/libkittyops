@@ -753,3 +753,94 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
                                        dx, dy, tile, cover_limit,
                                        rects_out, max_rects, out_count, bbox_out);
 }
+
+int32_t kops_inplace_scroll_strip_count(const kops_rect *shift_box, int32_t dx, int32_t dy)
+{
+    int32_t step, copy_len;
+    if (!shift_box || shift_box->w <= 0 || shift_box->h <= 0) {
+        return 0;
+    }
+    if ((dx == 0) == (dy == 0)) {
+        return 0;
+    }
+    if (dx != 0) {
+        step = dx > 0 ? dx : -dx;
+        copy_len = shift_box->w - step;
+    } else {
+        step = dy > 0 ? dy : -dy;
+        copy_len = shift_box->h - step;
+    }
+    if (step <= 0 || copy_len <= 0) {
+        return 0;
+    }
+    return (copy_len + step - 1) / step;
+}
+
+size_t kops_emit_inplace_scroll_apcs(char *dst, size_t dst_cap,
+                                     uint32_t image_id, uint32_t frame_num,
+                                     const kops_rect *shift_box, int32_t dx, int32_t dy)
+{
+    size_t pos = 0;
+    if (!dst || dst_cap == 0 || image_id == 0 || frame_num == 0 ||
+        kops_inplace_scroll_strip_count(shift_box, dx, dy) <= 0) {
+        return 0;
+    }
+    if (dx < 0) {
+        const int32_t step = -dx;
+        const int32_t copy_w = shift_box->w - step;
+        int32_t off;
+        for (off = 0; off < copy_w; off += step) {
+            const int32_t sw = (off + step <= copy_w) ? step : (copy_w - off);
+            const int32_t dx_i = shift_box->x + off;
+            const int32_t sx_i = dx_i + step;
+            const size_t n = kops_format_compose_apc(dst + pos, dst_cap - pos, image_id,
+                                                     frame_num, frame_num, sx_i, shift_box->y,
+                                                     dx_i, shift_box->y, sw, shift_box->h);
+            if (n == 0) { return 0; }
+            pos += n;
+        }
+    } else if (dx > 0) {
+        const int32_t step = dx;
+        int32_t rem = shift_box->w - step;
+        while (rem > 0) {
+            const int32_t sw = (rem >= step) ? step : rem;
+            const int32_t sx_i = shift_box->x + (rem - sw);
+            const int32_t dx_i = sx_i + step;
+            const size_t n = kops_format_compose_apc(dst + pos, dst_cap - pos, image_id,
+                                                     frame_num, frame_num, sx_i, shift_box->y,
+                                                     dx_i, shift_box->y, sw, shift_box->h);
+            if (n == 0) { return 0; }
+            pos += n;
+            rem -= sw;
+        }
+    } else if (dy < 0) {
+        const int32_t step = -dy;
+        const int32_t copy_h = shift_box->h - step;
+        int32_t off;
+        for (off = 0; off < copy_h; off += step) {
+            const int32_t sh = (off + step <= copy_h) ? step : (copy_h - off);
+            const int32_t dy_i = shift_box->y + off;
+            const int32_t sy_i = dy_i + step;
+            const size_t n = kops_format_compose_apc(dst + pos, dst_cap - pos, image_id,
+                                                     frame_num, frame_num, shift_box->x, sy_i,
+                                                     shift_box->x, dy_i, shift_box->w, sh);
+            if (n == 0) { return 0; }
+            pos += n;
+        }
+    } else {
+        const int32_t step = dy;
+        int32_t rem = shift_box->h - step;
+        while (rem > 0) {
+            const int32_t sh = (rem >= step) ? step : rem;
+            const int32_t sy_i = shift_box->y + (rem - sh);
+            const int32_t dy_i = sy_i + step;
+            const size_t n = kops_format_compose_apc(dst + pos, dst_cap - pos, image_id,
+                                                     frame_num, frame_num, shift_box->x, sy_i,
+                                                     shift_box->x, dy_i, shift_box->w, sh);
+            if (n == 0) { return 0; }
+            pos += n;
+            rem -= sh;
+        }
+    }
+    return pos;
+}

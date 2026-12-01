@@ -41,9 +41,10 @@ typedef enum kops_present_mode {
     KOPS_MODE_SKIP = 0,           /* Identical frame; 0 bytes written */
     KOPS_MODE_AF_SINGLE = 1,      /* Single a=f rect edit (parallel-zlib / libdeflate) */
     KOPS_MODE_AF_MULTI = 2,       /* Multiple a=f rect edits */
-    KOPS_MODE_SCROLL_COMPOSE = 3, /* a=c ping-pong shift + edge/sprite a=f + a=a flip */
+    KOPS_MODE_SCROLL_COMPOSE = 3, /* a=c scroll compose (2-frame ping-pong or 1-frame disjoint strips) */
     KOPS_MODE_FULL_DIRECT = 4,    /* Full-frame a=T / a=t direct (o=z) */
-    KOPS_MODE_FULL_SHM = 5        /* Full-frame a=T / a=t POSIX SHM (t=s) */
+    KOPS_MODE_FULL_SHM = 5,       /* Full-frame a=T / a=t POSIX SHM (t=s) or temp file (t=t) */
+    KOPS_MODE_Z_PATCH = 6         /* Z-stacked a=T overlay patches (when frame_edit == false) */
 } kops_present_mode;
 
 /*
@@ -57,13 +58,20 @@ typedef struct kops_caps {
     bool compose;              /* Supports a=c frame compose + a=a frame flip */
     bool shm;                  /* Supports t=s POSIX shared memory */
     bool placeholders;         /* Uses U=1 virtual placements (a=t instead of a=T on full) */
-    bool allow_scroll_compose; /* Enable scroll detection + a=c ping-pong when storage fits */
+    bool allow_scroll_compose; /* Enable scroll detection + a=c scroll compose when storage fits */
     float af_max_coverage;     /* Max dirty area ratio for a=f before falling back to full (0..1) */
     size_t af_max_pixels;      /* Max dirty pixel count for a=f */
     int32_t tile_size;         /* Tile diff granularity (default 32, clamped [8, 128]) */
     int32_t coalesce_gap;      /* Merge gap in pixels for multi-rect coalesce (default 2) */
     size_t coalesce_max_bloat; /* Reject coalesce if added clean pixels exceed this (default 65536) */
     int32_t zlib_level;        /* 1..9 (0 = default 3) */
+    bool temp_file;            /* Supports t=t auto-unlinked temp-file medium (fallback when t=s fails) */
+    bool transient_images;     /* Supports N=1 transient image flag (Kitty >= 0.48) */
+    bool tmux_passthrough;     /* Wrap emitted APCs in tmux DCS passthrough & coalesce a=f to 1 rect */
+    bool z_index_patches;      /* Supports z-ordered stacked a=T patch overlays (when !frame_edit) */
+    bool deletes_before_replace; /* Delete prior image ID before full replacement (Ghostty) */
+    int32_t cell_w;            /* Terminal cell width in px (required for pixel-placed KOPS_MODE_Z_PATCH) */
+    int32_t cell_h;            /* Terminal cell height in px (required for pixel-placed KOPS_MODE_Z_PATCH) */
 } kops_caps;
 
 /*
@@ -233,8 +241,57 @@ size_t kops_format_place_virtual_apc(char *dst, size_t dst_cap,
                                      uint32_t image_id, uint32_t placement_id,
                                      int32_t cols, int32_t rows);
 
-/* Emit a=d delete image + placements (d=I). */
+/*
+ * Emit optional CUP (\x1b[row;colH) + a=p cropped/sub-cell placement.
+ * Pass cell_col/cell_row >= 1 for 1-based terminal cell coords (0 = omit CUP).
+ * Pass src_w/src_h > 0 to specify source crop rect (x=src_x, y=src_y, w=src_w, h=src_h).
+ */
+size_t kops_format_place_crop_apc(char *dst, size_t dst_cap,
+                                  uint32_t image_id, uint32_t placement_id,
+                                  int32_t cell_col, int32_t cell_row,
+                                  int32_t src_x, int32_t src_y,
+                                  int32_t src_w, int32_t src_h,
+                                  int32_t off_x, int32_t off_y,
+                                  int32_t z_index);
+
+/* Emit a=d delete image + placements (d=I) or placement-only (d=i, keeping image cached). */
 size_t kops_format_delete_apc(char *dst, size_t dst_cap, uint32_t image_id);
+size_t kops_format_delete_placement_apc(char *dst, size_t dst_cap,
+                                        uint32_t image_id, uint32_t placement_id);
+
+/*
+ * Wrap a Kitty APC sequence in tmux DCS passthrough (\x1bPtmux;...\x1b\\),
+ * doubling every embedded 0x1b byte. Returns written length, or 0 on overflow.
+ */
+size_t kops_wrap_tmux_dcs(const char *apc, size_t apc_len, char *dst, size_t dst_cap);
+
+/*
+ * Single-frame in-place disjoint-strip a=c helpers (0 extra terminal frame RAM).
+ * Returns strip count for a pure 1D shift inside shift_box, or 0 if not 1D/invalid.
+ */
+int32_t kops_inplace_scroll_strip_count(const kops_rect *shift_box, int32_t dx, int32_t dy);
+size_t kops_emit_inplace_scroll_apcs(char *dst, size_t dst_cap,
+                                     uint32_t image_id, uint32_t frame_num,
+                                     const kops_rect *shift_box, int32_t dx, int32_t dy);
+
+/*
+ * Background pre-allocated & pre-faulted POSIX SHM pool (zero shm_open/mmap/page-fault
+ * latency on the hot frame thread).
+ */
+typedef struct kops_shm_pool kops_shm_pool;
+
+typedef struct kops_shm_region {
+    char name[64];
+    uint8_t *data;
+    size_t len;
+    int fd;
+} kops_shm_region;
+
+kops_shm_pool *kops_shm_pool_create(void);
+void kops_shm_pool_destroy(kops_shm_pool *pool);
+bool kops_shm_pool_acquire(kops_shm_pool *pool, size_t min_bytes, kops_shm_region *out);
+void kops_shm_region_detach(kops_shm_region *region);
+void kops_shm_region_abort(kops_shm_region *region);
 
 /*
  * Write raw pixels into a new POSIX shared-memory object and emit a single
@@ -244,6 +301,23 @@ size_t kops_emit_shm_transmit(char *dst, size_t dst_cap,
                               uint32_t image_id,
                               const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
                               bool place_now, int32_t place_cols, int32_t place_rows);
+
+/* Pooled SHM transmit (uses pool when non-NULL; supports optional N=1 transient flag). */
+size_t kops_emit_shm_transmit_ex(kops_shm_pool *pool, char *dst, size_t dst_cap,
+                                 uint32_t image_id,
+                                 const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
+                                 bool place_now, int32_t place_cols, int32_t place_rows,
+                                 bool transient);
+
+/*
+ * Write raw pixels into a temporary file containing "tty-graphics-protocol"
+ * and emit a single t=t Kitty APC. Terminal unlinks the file after reading.
+ */
+size_t kops_emit_temp_file_transmit(char *dst, size_t dst_cap,
+                                    uint32_t image_id,
+                                    const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
+                                    bool place_now, int32_t place_cols, int32_t place_rows,
+                                    bool transient);
 
 /* --------------------------------------------------------------------------
  * High-level single-call frame encoder (ideal for pixcell.LiveImage & TUIs)
@@ -270,6 +344,60 @@ bool kops_encode_frame(kops_encoder *enc,
                        const char **out_apc,
                        size_t *out_len,
                        kops_stats *out_stats);
+
+/* --------------------------------------------------------------------------
+ * Placement-repositioned scroll-stripe layer (a=t + cropped a=p + LRU cache)
+ * -------------------------------------------------------------------------- */
+
+typedef struct kops_stripe_cfg {
+    kops_rect viewport;          /* Screen pixel rect of scrollable viewport (x, y, w, h) */
+    int32_t cell_w;              /* Terminal cell width in pixels */
+    int32_t cell_h;              /* Terminal cell height in pixels */
+    int32_t stripe_px;           /* Stripe height in pixels (default 128, clamped [16, 512]) */
+    int32_t keep_screens;        /* Off-screen viewports to cache in terminal RAM (0 on Rex, 3 on Kitty/Ghostty) */
+    size_t hidden_budget_bytes;  /* Max cached off-screen stripe RGBA bytes (0 = default 64 MB) */
+    uint32_t base_image_id;      /* Starting Kitty image ID range (0 = default 1000000) */
+    int32_t z_index;             /* Placement z-index (default 0) */
+    int32_t bpp;                 /* 3 (RGB24) or 4 (RGBA32) */
+} kops_stripe_cfg;
+
+typedef struct kops_stripe_stats {
+    int32_t visible_stripes;
+    int32_t uploaded_stripes;
+    int32_t repositioned_stripes;
+    int32_t evicted_stripes;
+    size_t raw_bytes;
+    size_t wire_bytes;
+} kops_stripe_stats;
+
+typedef struct kops_stripe_layer kops_stripe_layer;
+
+/* On-demand stripe raster callback: fill dst_pixels (w * h * bpp bytes) for document rows [doc_y0, doc_y0 + h). */
+typedef bool (*kops_stripe_render_fn)(int64_t stripe_idx, int64_t doc_y0,
+                                      int32_t w, int32_t h,
+                                      uint8_t *dst_pixels, void *userdata);
+
+kops_stripe_layer *kops_stripe_layer_create(const kops_stripe_cfg *cfg);
+void kops_stripe_layer_destroy(kops_stripe_layer *layer);
+void kops_stripe_layer_invalidate_all(kops_stripe_layer *layer);
+void kops_stripe_layer_invalidate_range(kops_stripe_layer *layer, int64_t doc_y0, int64_t doc_y1);
+
+/* Delete all resident stripe images (a=d,d=I) and reset cache state. */
+bool kops_stripe_layer_clear(kops_stripe_layer *layer, kops_encoder *enc,
+                             const kops_caps *caps,
+                             const char **out_apc, size_t *out_len);
+
+/*
+ * Present scrollable document at pixel offset scroll_y (0 <= scroll_y < doc_h).
+ * Only calls render_fn for missing/invalidated stripes; cached stripes move via tiny a=p.
+ */
+bool kops_stripe_layer_present(kops_stripe_layer *layer,
+                               kops_encoder *enc,
+                               int64_t scroll_y, int64_t doc_h,
+                               kops_stripe_render_fn render_fn, void *userdata,
+                               const kops_caps *caps,
+                               const char **out_apc, size_t *out_len,
+                               kops_stripe_stats *out_stats);
 
 #ifdef __cplusplus
 }
