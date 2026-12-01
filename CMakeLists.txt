@@ -111,10 +111,12 @@ endif()
 
 set(KOPS_SOURCES
   src/parallel.c
+  src/shm_pool.c
   src/diff.c
   src/scroll.c
   src/compress.c
   src/apc.c
+  src/stripes.c
   src/encoder.c
 )
 

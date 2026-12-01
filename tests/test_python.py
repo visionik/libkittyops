@@ -40,6 +40,33 @@ class TestKittyOpsPython(unittest.TestCase):
             self.assertIn(b"\x1b_Ga=a,i=7,c=2,s=1,q=2\x1b\\", apc_scr)
             self.assertLess(st_scr.raw_bytes, len(f0) // 4)
 
+    def test_stripe_layer_and_z_patch(self) -> None:
+        caps = kittyops.Caps(shm=False)
+        calls = 0
+
+        def render_stripe(idx: int, _doc_y0: int, w: int, h: int) -> bytes:
+            nonlocal calls
+            calls += 1
+            return bytes([(idx * 23 + 17) & 0xFF]) * (w * h * 4)
+
+        with kittyops.Encoder(zlib_level=3) as enc:
+            with kittyops.StripeLayer((0, 0, 320, 256), (10, 20), stripe_px=128, keep_screens=2) as layer:
+                apc0, st0 = layer.present(enc, 0, 1024, render_stripe, caps)
+                self.assertEqual(st0.uploaded_stripes, 2)
+                self.assertIn(b"\x1b_Ga=p,i=1000000,", apc0)
+
+                apc1, st1 = layer.present(enc, 192, 1024, render_stripe, caps)
+                self.assertEqual(st1.uploaded_stripes, 2)
+                self.assertIn(b"a=d,d=i,i=1000000,p=1", apc1)
+
+                apc2, st2 = layer.present(enc, 0, 1024, render_stripe, caps)
+                self.assertEqual(st2.uploaded_stripes, 0)
+                self.assertEqual(st2.raw_bytes, 0)
+                self.assertEqual(calls, 4)
+
+                clr = layer.clear(enc, caps)
+                self.assertIn(b"a=d,d=I,i=1000000", clr)
+
 
 if __name__ == "__main__":
     unittest.main()

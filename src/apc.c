@@ -211,6 +211,69 @@ size_t kops_format_place_virtual_apc(char *dst, size_t dst_cap,
     return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
 }
 
+size_t kops_format_place_crop_apc(char *dst, size_t dst_cap,
+                                  uint32_t image_id, uint32_t placement_id,
+                                  int32_t cell_col, int32_t cell_row,
+                                  int32_t src_x, int32_t src_y,
+                                  int32_t src_w, int32_t src_h,
+                                  int32_t off_x, int32_t off_y,
+                                  int32_t z_index)
+{
+    size_t pos = 0;
+    int n;
+    if (!dst || dst_cap < 48u || image_id == 0) {
+        return 0;
+    }
+    if (cell_col >= 1 && cell_row >= 1) {
+        n = snprintf(dst + pos, dst_cap - pos, "\x1b[%d;%dH", (int)cell_row, (int)cell_col);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    n = snprintf(dst + pos, dst_cap - pos, "\x1b_Ga=p,i=%u,p=%u,C=1",
+                 (unsigned)image_id, (unsigned)(placement_id ? placement_id : 1u));
+    if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+    pos += (size_t)n;
+    if (src_x > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",x=%d", (int)src_x);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (src_y > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",y=%d", (int)src_y);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (src_w > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",w=%d", (int)src_w);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (src_h > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",h=%d", (int)src_h);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (off_x > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",X=%d", (int)off_x);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (off_y > 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",Y=%d", (int)off_y);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    if (z_index != 0) {
+        n = snprintf(dst + pos, dst_cap - pos, ",z=%d", (int)z_index);
+        if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+        pos += (size_t)n;
+    }
+    n = snprintf(dst + pos, dst_cap - pos, ",q=2\x1b\\");
+    if (n <= 0 || pos + (size_t)n >= dst_cap) { return 0; }
+    pos += (size_t)n;
+    return pos;
+}
+
 size_t kops_format_delete_apc(char *dst, size_t dst_cap, uint32_t image_id)
 {
     int n;
@@ -221,82 +284,241 @@ size_t kops_format_delete_apc(char *dst, size_t dst_cap, uint32_t image_id)
     return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
 }
 
-size_t kops_emit_shm_transmit(char *dst, size_t dst_cap,
-                              uint32_t image_id,
-                              const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
-                              bool place_now, int32_t place_cols, int32_t place_rows)
+size_t kops_format_delete_placement_apc(char *dst, size_t dst_cap,
+                                        uint32_t image_id, uint32_t placement_id)
+{
+    int n;
+    if (!dst || dst_cap == 0 || image_id == 0) {
+        return 0;
+    }
+    n = snprintf(dst, dst_cap, "\x1b_Ga=d,d=i,i=%u,p=%u,q=2\x1b\\",
+                 (unsigned)image_id, (unsigned)(placement_id ? placement_id : 1u));
+    return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+}
+
+size_t kops_wrap_tmux_dcs(const char *apc, size_t apc_len, char *dst, size_t dst_cap)
+{
+    size_t i, o = 0;
+    size_t esc_count = 0;
+    if (!apc || apc_len == 0 || !dst) {
+        return 0;
+    }
+    for (i = 0; i < apc_len; ++i) {
+        if ((unsigned char)apc[i] == 0x1bu) {
+            esc_count++;
+        }
+    }
+    /* "\x1bPtmux;" (7) + apc_len + esc_count + "\x1b\\" (2) */
+    if (dst_cap < 9u + apc_len + esc_count) {
+        return 0;
+    }
+    memcpy(dst + o, "\x1bPtmux;", 7u);
+    o += 7u;
+    for (i = 0; i < apc_len; ++i) {
+        if ((unsigned char)apc[i] == 0x1bu) {
+            dst[o++] = '\x1b';
+        }
+        dst[o++] = apc[i];
+    }
+    dst[o++] = '\x1b';
+    dst[o++] = '\\';
+    if (o < dst_cap) {
+        dst[o] = '\0';
+    }
+    return o;
+}
+
+static size_t kops_format_named_transmit(char *dst, size_t dst_cap,
+                                         char medium, uint32_t image_id,
+                                         int32_t w, int32_t h, int32_t bpp,
+                                         size_t data_size, size_t region_size,
+                                         bool place_now, int32_t place_cols, int32_t place_rows,
+                                         bool transient, const char *b64_name)
+{
+    const int kitty_f = (bpp == 4) ? 32 : 24;
+    char sz_opt[32];
+    const char *n_opt = transient ? ",N=1" : "";
+    int n;
+
+    if (region_size > data_size) {
+        snprintf(sz_opt, sizeof(sz_opt), ",S=%zu", data_size);
+    } else {
+        sz_opt[0] = '\0';
+    }
+    if (place_now && place_cols > 0 && place_rows > 0) {
+        n = snprintf(dst, dst_cap,
+                     "\x1b_Ga=T,f=%d,t=%c,i=%u,p=1,s=%d,v=%d,c=%d,r=%d,C=1%s%s,q=2;%s\x1b\\",
+                     kitty_f, medium, (unsigned)image_id, (int)w, (int)h,
+                     (int)place_cols, (int)place_rows, sz_opt, n_opt, b64_name);
+    } else if (place_now) {
+        n = snprintf(dst, dst_cap,
+                     "\x1b_Ga=T,f=%d,t=%c,i=%u,p=1,s=%d,v=%d,C=1%s%s,q=2;%s\x1b\\",
+                     kitty_f, medium, (unsigned)image_id, (int)w, (int)h,
+                     sz_opt, n_opt, b64_name);
+    } else {
+        n = snprintf(dst, dst_cap,
+                     "\x1b_Ga=t,f=%d,t=%c,i=%u,s=%d,v=%d%s%s,q=2;%s\x1b\\",
+                     kitty_f, medium, (unsigned)image_id, (int)w, (int)h,
+                     sz_opt, n_opt, b64_name);
+    }
+    return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+}
+
+size_t kops_emit_shm_transmit_ex(kops_shm_pool *pool, char *dst, size_t dst_cap,
+                                 uint32_t image_id,
+                                 const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
+                                 bool place_now, int32_t place_cols, int32_t place_rows,
+                                 bool transient)
 {
 #ifdef _WIN32
-    (void)dst;
-    (void)dst_cap;
-    (void)image_id;
-    (void)pixels;
-    (void)w;
-    (void)h;
-    (void)bpp;
-    (void)place_now;
-    (void)place_cols;
-    (void)place_rows;
+    (void)pool; (void)dst; (void)dst_cap; (void)image_id; (void)pixels;
+    (void)w; (void)h; (void)bpp; (void)place_now; (void)place_cols; (void)place_rows;
+    (void)transient;
     return 0;
 #else
-    static uint32_t seq = 1u;
-    char name[64];
-    char b64_name[128];
     const size_t raw_len = (size_t)w * (size_t)h * (size_t)bpp;
-    const int kitty_f = (bpp == 4) ? 32 : 24;
-    int fd;
-    void *map;
-    size_t b64_n;
-    int n;
+    char b64_name[128];
+    size_t b64_n, n;
 
     if (!dst || dst_cap < 128u || !pixels || image_id == 0 ||
         w <= 0 || h <= 0 || (bpp != 3 && bpp != 4)) {
         return 0;
     }
 
-    snprintf(name, sizeof(name), "/kops-%ld-%u", (long)getpid(), (unsigned)(seq++));
-    fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (pool) {
+        kops_shm_region reg;
+        if (!kops_shm_pool_acquire(pool, raw_len, &reg)) {
+            return 0;
+        }
+        memcpy(reg.data, pixels, raw_len);
+        b64_n = kops_base64_encode((const uint8_t *)reg.name, strlen(reg.name), b64_name, sizeof(b64_name));
+        if (b64_n == 0) {
+            kops_shm_region_abort(&reg);
+            return 0;
+        }
+        n = kops_format_named_transmit(dst, dst_cap, 's', image_id, w, h, bpp,
+                                       raw_len, reg.len, place_now, place_cols, place_rows,
+                                       transient, b64_name);
+        if (n == 0) {
+            kops_shm_region_abort(&reg);
+            return 0;
+        }
+        kops_shm_region_detach(&reg);
+        return n;
+    }
+
+    {
+        static uint32_t seq = 1u;
+        char name[64];
+        int fd;
+        void *map;
+
+        snprintf(name, sizeof(name), "/kops-%ld-%u", (long)getpid(), (unsigned)(seq++));
+        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd < 0) {
+            return 0;
+        }
+        if (ftruncate(fd, (off_t)raw_len) != 0) {
+            close(fd);
+            shm_unlink(name);
+            return 0;
+        }
+        map = mmap(NULL, raw_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            close(fd);
+            shm_unlink(name);
+            return 0;
+        }
+        memcpy(map, pixels, raw_len);
+        munmap(map, raw_len);
+        close(fd);
+
+        b64_n = kops_base64_encode((const uint8_t *)name, strlen(name), b64_name, sizeof(b64_name));
+        if (b64_n == 0) {
+            shm_unlink(name);
+            return 0;
+        }
+        n = kops_format_named_transmit(dst, dst_cap, 's', image_id, w, h, bpp,
+                                       raw_len, raw_len, place_now, place_cols, place_rows,
+                                       transient, b64_name);
+        if (n == 0) {
+            shm_unlink(name);
+            return 0;
+        }
+        return n;
+    }
+#endif
+}
+
+size_t kops_emit_shm_transmit(char *dst, size_t dst_cap,
+                              uint32_t image_id,
+                              const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
+                              bool place_now, int32_t place_cols, int32_t place_rows)
+{
+    return kops_emit_shm_transmit_ex(NULL, dst, dst_cap, image_id, pixels, w, h, bpp,
+                                     place_now, place_cols, place_rows, false);
+}
+
+size_t kops_emit_temp_file_transmit(char *dst, size_t dst_cap,
+                                    uint32_t image_id,
+                                    const uint8_t *pixels, int32_t w, int32_t h, int32_t bpp,
+                                    bool place_now, int32_t place_cols, int32_t place_rows,
+                                    bool transient)
+{
+#ifdef _WIN32
+    (void)dst; (void)dst_cap; (void)image_id; (void)pixels;
+    (void)w; (void)h; (void)bpp; (void)place_now; (void)place_cols; (void)place_rows;
+    (void)transient;
+    return 0;
+#else
+    static uint32_t tseq = 1u;
+    const size_t raw_len = (size_t)w * (size_t)h * (size_t)bpp;
+    const char *tmpdir = getenv("TMPDIR");
+    char path[192];
+    char b64_path[320];
+    int fd;
+    size_t written = 0, b64_n, n;
+
+    if (!dst || dst_cap < 160u || !pixels || image_id == 0 ||
+        w <= 0 || h <= 0 || (bpp != 3 && bpp != 4)) {
+        return 0;
+    }
+    if (!tmpdir || !tmpdir[0] || strlen(tmpdir) > 96u) {
+        tmpdir = "/tmp";
+    }
+    {
+        const size_t tlen = strlen(tmpdir);
+        const char *sep = (tlen > 0 && tmpdir[tlen - 1] == '/') ? "" : "/";
+        snprintf(path, sizeof(path), "%s%stty-graphics-protocol-kops-%ld-%u.raw",
+                 tmpdir, sep, (long)getpid(), (unsigned)(tseq++));
+    }
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (fd < 0) {
         return 0;
     }
-    if (ftruncate(fd, (off_t)raw_len) != 0) {
-        close(fd);
-        shm_unlink(name);
-        return 0;
+    while (written < raw_len) {
+        const ssize_t wr = write(fd, pixels + written, raw_len - written);
+        if (wr <= 0) {
+            close(fd);
+            unlink(path);
+            return 0;
+        }
+        written += (size_t)wr;
     }
-    map = mmap(NULL, raw_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        close(fd);
-        shm_unlink(name);
-        return 0;
-    }
-    memcpy(map, pixels, raw_len);
-    munmap(map, raw_len);
     close(fd);
 
-    b64_n = kops_base64_encode((const uint8_t *)name, strlen(name), b64_name, sizeof(b64_name));
+    b64_n = kops_base64_encode((const uint8_t *)path, strlen(path), b64_path, sizeof(b64_path));
     if (b64_n == 0) {
-        shm_unlink(name);
+        unlink(path);
         return 0;
     }
-    if (place_now && place_cols > 0 && place_rows > 0) {
-        n = snprintf(dst, dst_cap,
-                     "\x1b_Ga=T,f=%d,t=s,i=%u,p=1,s=%d,v=%d,c=%d,r=%d,C=1,q=2;%s\x1b\\",
-                     kitty_f, (unsigned)image_id, (int)w, (int)h,
-                     (int)place_cols, (int)place_rows, b64_name);
-    } else if (place_now) {
-        n = snprintf(dst, dst_cap,
-                     "\x1b_Ga=T,f=%d,t=s,i=%u,p=1,s=%d,v=%d,C=1,q=2;%s\x1b\\",
-                     kitty_f, (unsigned)image_id, (int)w, (int)h, b64_name);
-    } else {
-        n = snprintf(dst, dst_cap,
-                     "\x1b_Ga=t,f=%d,t=s,i=%u,s=%d,v=%d,q=2;%s\x1b\\",
-                     kitty_f, (unsigned)image_id, (int)w, (int)h, b64_name);
-    }
-    if (n <= 0 || (size_t)n >= dst_cap) {
-        shm_unlink(name);
+    n = kops_format_named_transmit(dst, dst_cap, 't', image_id, w, h, bpp,
+                                   raw_len, raw_len, place_now, place_cols, place_rows,
+                                   transient, b64_path);
+    if (n == 0) {
+        unlink(path);
         return 0;
     }
-    return (size_t)n;
+    return n;
 #endif
 }
