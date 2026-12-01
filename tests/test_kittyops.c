@@ -666,10 +666,86 @@ static void test_base64_parity(void)
     }
 }
 
+static bool noop_stripe_render(int64_t stripe_idx, int64_t doc_y0,
+                               int32_t w, int32_t h,
+                               uint8_t *dst_pixels, void *userdata)
+{
+    (void)stripe_idx; (void)doc_y0; (void)userdata;
+    memset(dst_pixels, 0x42, (size_t)w * (size_t)h * 3u);
+    return true;
+}
+
+static void test_adversarial_boundaries(void)
+{
+    char tiny[128];
+    const uint8_t sample[64] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    size_t cap;
+    kops_rect box = { 0, 0, 128, 64 };
+    kops_rect bad_box = { 0, 0, 0, -5 };
+    int32_t dx = 0, dy = 0;
+    float conf = 0.0f;
+
+    /* NULL and zero-capacity guards across all formatters */
+    check(kops_base64_encode(NULL, 10, tiny, sizeof(tiny)) == 0, "b64 NULL src -> 0");
+    check(kops_base64_encode(sample, 10, NULL, sizeof(tiny)) == 0, "b64 NULL dst -> 0");
+    check(kops_base64_encode(sample, 10, tiny, 4) == 0, "b64 undersized cap -> 0");
+    check(kops_format_compose_apc(NULL, 128, 1, 1, 2, 0, 0, 0, 0, 10, 10) == 0, "compose NULL dst");
+    check(kops_format_compose_apc(tiny, sizeof(tiny), 0, 1, 2, 0, 0, 0, 0, 10, 10) == 0, "compose id=0");
+    check(kops_format_compose_apc(tiny, sizeof(tiny), 1, 1, 2, 0, 0, 0, 0, 0, 10) == 0, "compose w=0");
+    check(kops_format_place_crop_apc(NULL, 128, 1, 1, 1, 1, 0, 0, 10, 10, 0, 0, 0) == 0, "place_crop NULL");
+    check(kops_wrap_tmux_dcs(NULL, 10, tiny, sizeof(tiny)) == 0, "tmux wrap NULL");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &bad_box, -4, 0) == 0, "inplace bad box");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &box, 0, 0) == 0, "inplace dx=dy=0");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &box, 4, 4) == 0, "inplace diagonal rejected");
+    check(!kops_detect_scroll(NULL, sample, 128, 64, 3, NULL, &dx, &dy, &conf), "detect_scroll NULL");
+    check(!kops_detect_scroll(sample, sample, 16, 16, 5, NULL, &dx, &dy, &conf), "detect_scroll bad bpp");
+
+    /* Sweeping every undersized buffer capacity 0..127 must never OOB write (ASan verified) */
+    for (cap = 0; cap < sizeof(tiny); ++cap) {
+        size_t n1 = kops_format_compose_apc(tiny, cap, 42, 1, 2, 12, 34, 56, 78, 640, 480);
+        size_t n2 = kops_format_place_crop_apc(tiny, cap, 42, 1, 3, 4, 10, 20, 100, 50, 2, 3, 5);
+        size_t n3 = kops_wrap_tmux_dcs("\x1b_Ga=d,d=A\x1b\\", 13u, tiny, cap);
+        check(n1 <= cap && n2 <= cap && n3 <= cap, "formatter never exceeds dst_cap");
+    }
+
+    /* StripeLayer extreme/invalid inputs */
+    {
+        kops_stripe_cfg cfg;
+        kops_stripe_cfg bad;
+        kops_stripe_layer *sl;
+        kops_encoder *enc = kops_encoder_create(1);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stripe_stats st;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.viewport.x = 0; cfg.viewport.y = 0; cfg.viewport.w = 128; cfg.viewport.h = 64;
+        cfg.cell_w = 16; cfg.cell_h = 16; cfg.stripe_px = 32; cfg.keep_screens = 0;
+        cfg.base_image_id = 500; cfg.bpp = 3;
+        sl = kops_stripe_layer_create(&cfg);
+        check(sl != NULL, "stripe layer create keep_screens=0");
+        check(kops_stripe_layer_create(NULL) == NULL, "stripe layer NULL cfg rejected");
+        bad = cfg; bad.viewport.w = 0;
+        check(kops_stripe_layer_create(&bad) == NULL, "stripe layer w=0 rejected");
+        bad = cfg; bad.cell_w = 0;
+        check(kops_stripe_layer_create(&bad) == NULL, "stripe layer cell_w=0 rejected");
+
+        kops_caps_default(&caps);
+        check(kops_stripe_layer_present(sl, enc, -100, 256, noop_stripe_render, NULL, &caps, &apc, &apc_len, &st),
+              "stripe layer negative scroll_y clamped safely");
+        check(kops_stripe_layer_present(sl, enc, 999999, 256, noop_stripe_render, NULL, &caps, &apc, &apc_len, &st),
+              "stripe layer huge scroll_y clamped safely");
+        kops_stripe_layer_destroy(sl);
+        kops_encoder_destroy(enc);
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
     test_base64_parity();
+    test_adversarial_boundaries();
     test_rect_and_coalesce();
     test_tile_diff_and_xrgb();
     test_compress_roundtrip();

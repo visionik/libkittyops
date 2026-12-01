@@ -851,15 +851,15 @@ kops_diff_outcome kops_diff_shifted_rects_roi(const uint8_t *prev, const uint8_t
                 }
             } else if (run_x0 >= 0) {
                 const int32_t run_w = run_x1 - run_x0;
-                const int32_t ry0 = ty + run_y0;
-                const int32_t rh = (ty + run_y1) - ry0;
-                dirty_px += (size_t)run_w * (size_t)rh;
+                const int32_t run_ry0 = ty + run_y0;
+                const int32_t run_rh = (ty + run_y1) - run_ry0;
+                dirty_px += (size_t)run_w * (size_t)run_rh;
                 if (!overflow) {
                     bool extended = false;
                     int32_t k;
                     for (k = n_acc - 1; k >= 0; --k) {
-                        if (acc[k].x == run_x0 && acc[k].w == run_w && acc[k].y + acc[k].h == ry0) {
-                            acc[k].h += rh;
+                        if (acc[k].x == run_x0 && acc[k].w == run_w && acc[k].y + acc[k].h == run_ry0) {
+                            acc[k].h += run_rh;
                             extended = true;
                             break;
                         }
@@ -867,9 +867,9 @@ kops_diff_outcome kops_diff_shifted_rects_roi(const uint8_t *prev, const uint8_t
                     if (!extended) {
                         if (n_acc < 64) {
                             acc[n_acc].x = run_x0;
-                            acc[n_acc].y = ry0;
+                            acc[n_acc].y = run_ry0;
                             acc[n_acc].w = run_w;
-                            acc[n_acc].h = rh;
+                            acc[n_acc].h = run_rh;
                             n_acc++;
                         } else {
                             overflow = true;
