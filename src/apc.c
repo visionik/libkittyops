@@ -210,23 +210,70 @@ bool kops_append_rect_edit(kops_encoder *enc,
     return true;
 }
 
+static bool kops_compose_force_verbose(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_VERBOSE_COMPOSE");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static inline char *kops_put_u32(char *p, uint32_t v)
+{
+    char tmp[12];
+    int n = 0;
+    if (v == 0u) {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0u) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
 size_t kops_format_compose_apc(char *dst, size_t dst_cap,
                                uint32_t image_id, uint32_t src_frame, uint32_t dst_frame,
                                int32_t src_x, int32_t src_y,
                                int32_t dst_x, int32_t dst_y,
                                int32_t w, int32_t h)
 {
-    int n;
     if (!dst || dst_cap == 0 || image_id == 0 || src_frame == 0 || dst_frame == 0 || w <= 0 || h <= 0) {
         return 0;
     }
     /* Verified against both Kitty graphics.c & Ghostty graphics_command.zig:
-     * r=src_frame, c=dst_frame, x/y=dst coords, X/Y=src coords, C=1 overwrite. */
-    n = snprintf(dst, dst_cap,
-                 "\x1b_Ga=c,i=%u,r=%u,c=%u,w=%d,h=%d,x=%d,y=%d,X=%d,Y=%d,C=1,q=2\x1b\\",
-                 (unsigned)image_id, (unsigned)src_frame, (unsigned)dst_frame,
-                 (int)w, (int)h, (int)dst_x, (int)dst_y, (int)src_x, (int)src_y);
-    return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+     * r=src_frame, c=dst_frame, x/y=dst coords, X/Y=src coords, C=1 overwrite;
+     * x, y, X, Y default to 0 when omitted. */
+    if (!kops_compose_force_verbose() && dst_cap >= 96u &&
+        src_x >= 0 && src_y >= 0 && dst_x >= 0 && dst_y >= 0) {
+        char *p = dst;
+        memcpy(p, "\x1b_Ga=c,i=", 9u); p += 9u;
+        p = kops_put_u32(p, image_id);
+        memcpy(p, ",r=", 3u); p += 3u; p = kops_put_u32(p, src_frame);
+        memcpy(p, ",c=", 3u); p += 3u; p = kops_put_u32(p, dst_frame);
+        memcpy(p, ",w=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)w);
+        memcpy(p, ",h=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)h);
+        if (dst_x != 0) { memcpy(p, ",x=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)dst_x); }
+        if (dst_y != 0) { memcpy(p, ",y=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)dst_y); }
+        if (src_x != 0) { memcpy(p, ",X=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)src_x); }
+        if (src_y != 0) { memcpy(p, ",Y=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)src_y); }
+        memcpy(p, ",C=1,q=2\x1b\\", 10u); p += 10u;
+        *p = '\0';
+        return (size_t)(p - dst);
+    }
+    {
+        const int n = snprintf(dst, dst_cap,
+                               "\x1b_Ga=c,i=%u,r=%u,c=%u,w=%d,h=%d,x=%d,y=%d,X=%d,Y=%d,C=1,q=2\x1b\\",
+                               (unsigned)image_id, (unsigned)src_frame, (unsigned)dst_frame,
+                               (int)w, (int)h, (int)dst_x, (int)dst_y, (int)src_x, (int)src_y);
+        return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+    }
 }
 
 size_t kops_format_animate_select_apc(char *dst, size_t dst_cap,

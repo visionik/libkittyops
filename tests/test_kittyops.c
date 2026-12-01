@@ -254,7 +254,7 @@ static void test_scroll_and_compose_pipeline(void)
     check(kops_encode_frame(enc, 42, f0, f1, w, h, 3, &caps, &apc, &apc_len, &st), "encode scroll 1->2");
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "mode SCROLL_COMPOSE 1->2");
     check_int(st.scroll_dy, 16, "stats scroll_dy == 16");
-    check(strstr(apc, "\x1b_Ga=c,i=42,r=1,c=2,w=640,h=464,x=0,y=16,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=42,r=1,c=2,w=640,h=464,y=16,C=1,q=2\x1b\\") != NULL,
           "a=c r=1->c=2 exact keys");
     check(strstr(apc, "\x1b_Ga=a,i=42,c=2,s=1,q=2\x1b\\") != NULL, "a=a selects frame 2");
     check(st.raw_bytes < len / 4u, "scroll compose raw_bytes << full frame");
@@ -263,7 +263,7 @@ static void test_scroll_and_compose_pipeline(void)
     fill_pattern(f2, w, h, 3, 0, 32);
     check(kops_encode_frame(enc, 42, f1, f2, w, h, 3, &caps, &apc, &apc_len, &st), "encode scroll 2->1");
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "mode SCROLL_COMPOSE 2->1");
-    check(strstr(apc, "\x1b_Ga=c,i=42,r=2,c=1,w=640,h=464,x=0,y=16,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=42,r=2,c=1,w=640,h=464,y=16,C=1,q=2\x1b\\") != NULL,
           "a=c r=2->c=1 ping-pong exact keys");
     check(strstr(apc, "\x1b_Ga=a,i=42,c=1,s=1,q=2\x1b\\") != NULL, "a=a selects frame 1");
 
@@ -402,7 +402,7 @@ static void test_sparse_dark_chart_scroll(void)
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "sparse chart uses SCROLL_COMPOSE");
     check_int(st.scroll_dx, -2, "sparse chart stats scroll_dx == -2");
     check_int(st.scroll_dy, 0, "sparse chart stats scroll_dy == 0");
-    check(strstr(apc, "\x1b_Ga=c,i=77,r=1,c=2,w=960,h=600,x=0,y=0,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=77,r=1,c=2,w=960,h=600,C=1,q=2\x1b\\") != NULL,
           "sparse chart emits full-frame base a=c");
     check(st.raw_bytes < (size_t)(780 * 380 * 3) / 4u,
           "sparse chart ROI scroll cuts raw_bytes by > 75%");
