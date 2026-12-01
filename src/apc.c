@@ -1,6 +1,10 @@
 #include "kops_internal.h"
 
 #include <stdio.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define KOPS_HAVE_NEON64 1
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -9,6 +13,18 @@
 
 static const char kops_b64_table[65] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#ifdef KOPS_HAVE_NEON64
+static bool kops_b64_force_scalar(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCALAR_B64");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+#endif
 
 size_t kops_base64_encoded_len(size_t raw_len)
 {
@@ -26,6 +42,34 @@ size_t kops_base64_encode(const uint8_t *src, size_t len, char *dst, size_t dst_
         if (dst_cap > 0) { dst[0] = '\0'; }
         return 0;
     }
+#ifdef KOPS_HAVE_NEON64
+    if (len >= 48u && !kops_b64_force_scalar()) {
+        uint8x16x4_t tbl;
+        const uint8x16_t mask63 = vdupq_n_u8(63u);
+        tbl.val[0] = vld1q_u8((const uint8_t *)(kops_b64_table + 0));
+        tbl.val[1] = vld1q_u8((const uint8_t *)(kops_b64_table + 16));
+        tbl.val[2] = vld1q_u8((const uint8_t *)(kops_b64_table + 32));
+        tbl.val[3] = vld1q_u8((const uint8_t *)(kops_b64_table + 48));
+        while (i + 48u <= len) {
+            const uint8x16x3_t in = vld3q_u8(src + i);
+            const uint8x16_t b0 = in.val[0];
+            const uint8x16_t b1 = in.val[1];
+            const uint8x16_t b2 = in.val[2];
+            const uint8x16_t idx0 = vshrq_n_u8(b0, 2);
+            const uint8x16_t idx1 = vandq_u8(vorrq_u8(vshlq_n_u8(b0, 4), vshrq_n_u8(b1, 4)), mask63);
+            const uint8x16_t idx2 = vandq_u8(vorrq_u8(vshlq_n_u8(b1, 2), vshrq_n_u8(b2, 6)), mask63);
+            const uint8x16_t idx3 = vandq_u8(b2, mask63);
+            uint8x16x4_t out;
+            out.val[0] = vqtbl4q_u8(tbl, idx0);
+            out.val[1] = vqtbl4q_u8(tbl, idx1);
+            out.val[2] = vqtbl4q_u8(tbl, idx2);
+            out.val[3] = vqtbl4q_u8(tbl, idx3);
+            vst4q_u8((uint8_t *)(dst + o), out);
+            i += 48u;
+            o += 64u;
+        }
+    }
+#endif
     while (i + 3u <= len) {
         const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
         dst[o + 0] = kops_b64_table[(v >> 18) & 63u];

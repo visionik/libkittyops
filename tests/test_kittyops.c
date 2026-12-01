@@ -629,9 +629,47 @@ static void test_phase3_stripes_and_zpatches(void)
     }
 }
 
+static void test_base64_parity(void)
+{
+    static const char tbl[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t src[512];
+    char got[1024];
+    char exp[1024];
+    size_t n, i;
+    for (i = 0; i < sizeof(src); ++i) {
+        src[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    }
+    for (n = 0; n <= 300u; ++n) {
+        size_t o = 0;
+        const size_t got_n = kops_base64_encode(src, n, got, sizeof(got));
+        for (i = 0; i + 3u <= n; i += 3u) {
+            const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
+            exp[o++] = tbl[(v >> 18) & 63u];
+            exp[o++] = tbl[(v >> 12) & 63u];
+            exp[o++] = tbl[(v >> 6) & 63u];
+            exp[o++] = tbl[v & 63u];
+        }
+        if (i < n) {
+            const uint32_t b0 = src[i];
+            const uint32_t b1 = (i + 1u < n) ? src[i + 1] : 0u;
+            const uint32_t v = (b0 << 16) | (b1 << 8);
+            exp[o++] = tbl[(v >> 18) & 63u];
+            exp[o++] = tbl[(v >> 12) & 63u];
+            exp[o++] = (i + 1u < n) ? tbl[(v >> 6) & 63u] : '=';
+            exp[o++] = '=';
+        }
+        check(got_n == o, "base64 length match");
+        if (o > 0) {
+            check(memcmp(got, exp, o) == 0, "base64 NEON == scalar reference");
+        }
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
+    test_base64_parity();
     test_rect_and_coalesce();
     test_tile_diff_and_xrgb();
     test_compress_roundtrip();
