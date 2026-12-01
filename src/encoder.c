@@ -313,9 +313,14 @@ bool kops_encode_frame(kops_encoder *enc,
                 kops_rect srects[KOPS_MAX_RECTS];
                 kops_rect sbbox;
                 int32_t sn = 0;
+                const int32_t abs_dx = sdx >= 0 ? sdx : -sdx;
+                const int32_t abs_dy = sdy >= 0 ? sdy : -sdy;
+                const bool use_roi = (raw_cov < 0.85f) &&
+                                     (bbox.w > abs_dx) && (bbox.h > abs_dy);
+                const kops_rect *sroi = use_roi ? &bbox : NULL;
                 const uint64_t sd0 = kops_now_ns();
-                const kops_diff_outcome sdiff = kops_diff_shifted_rects(
-                    prev_fb, curr_fb, fb_w, fb_h, bpp, sdx, sdy, tile, 0.90f,
+                const kops_diff_outcome sdiff = kops_diff_shifted_rects_roi(
+                    prev_fb, curr_fb, fb_w, fb_h, bpp, sroi, sdx, sdy, tile, 0.90f,
                     srects, KOPS_MAX_RECTS, &sn, &sbbox);
                 st.scroll_ns += (kops_now_ns() - sd0);
 
@@ -332,12 +337,16 @@ bool kops_encode_frame(kops_encoder *enc,
                     if (shifted_px * 5u < unshifted_px * 3u) {
                         const uint32_t src_f = enc->active_frame;
                         const uint32_t dst_f = (src_f == 1u) ? 2u : 1u;
-                        const int32_t copy_w = fb_w - (sdx >= 0 ? sdx : -sdx);
-                        const int32_t copy_h = fb_h - (sdy >= 0 ? sdy : -sdy);
-                        const int32_t src_x = sdx < 0 ? -sdx : 0;
-                        const int32_t src_y = sdy < 0 ? -sdy : 0;
-                        const int32_t dst_x = sdx > 0 ? sdx : 0;
-                        const int32_t dst_y = sdy > 0 ? sdy : 0;
+                        const int32_t rx = sroi ? sroi->x : 0;
+                        const int32_t ry = sroi ? sroi->y : 0;
+                        const int32_t rw = sroi ? sroi->w : fb_w;
+                        const int32_t rh = sroi ? sroi->h : fb_h;
+                        const int32_t copy_w = rw - abs_dx;
+                        const int32_t copy_h = rh - abs_dy;
+                        const int32_t src_x = rx + (sdx < 0 ? -sdx : 0);
+                        const int32_t src_y = ry + (sdy < 0 ? -sdy : 0);
+                        const int32_t dst_x = rx + (sdx > 0 ? sdx : 0);
+                        const int32_t dst_y = ry + (sdy > 0 ? sdy : 0);
                         char cmd[192];
                         size_t clen;
                         const uint64_t e0 = kops_now_ns();
@@ -351,6 +360,16 @@ bool kops_encode_frame(kops_encoder *enc,
                                 return false;
                             }
                             enc->frame2_created = true;
+                        }
+
+                        if (sroi) {
+                            /* Preserve all stationary chrome outside scroll_roi with a 0-byte copy. */
+                            clen = kops_format_compose_apc(cmd, sizeof(cmd), image_id,
+                                                           src_f, dst_f,
+                                                           0, 0, 0, 0, fb_w, fb_h);
+                            if (clen == 0 || !kops_out_append(enc, cmd, clen)) {
+                                return false;
+                            }
                         }
 
                         clen = kops_format_compose_apc(cmd, sizeof(cmd), image_id,
