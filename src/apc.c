@@ -1,6 +1,10 @@
 #include "kops_internal.h"
 
 #include <stdio.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define KOPS_HAVE_NEON64 1
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -9,6 +13,18 @@
 
 static const char kops_b64_table[65] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#ifdef KOPS_HAVE_NEON64
+static bool kops_b64_force_scalar(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCALAR_B64");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+#endif
 
 size_t kops_base64_encoded_len(size_t raw_len)
 {
@@ -26,6 +42,34 @@ size_t kops_base64_encode(const uint8_t *src, size_t len, char *dst, size_t dst_
         if (dst_cap > 0) { dst[0] = '\0'; }
         return 0;
     }
+#ifdef KOPS_HAVE_NEON64
+    if (len >= 48u && !kops_b64_force_scalar()) {
+        uint8x16x4_t tbl;
+        const uint8x16_t mask63 = vdupq_n_u8(63u);
+        tbl.val[0] = vld1q_u8((const uint8_t *)(kops_b64_table + 0));
+        tbl.val[1] = vld1q_u8((const uint8_t *)(kops_b64_table + 16));
+        tbl.val[2] = vld1q_u8((const uint8_t *)(kops_b64_table + 32));
+        tbl.val[3] = vld1q_u8((const uint8_t *)(kops_b64_table + 48));
+        while (i + 48u <= len) {
+            const uint8x16x3_t in = vld3q_u8(src + i);
+            const uint8x16_t b0 = in.val[0];
+            const uint8x16_t b1 = in.val[1];
+            const uint8x16_t b2 = in.val[2];
+            const uint8x16_t idx0 = vshrq_n_u8(b0, 2);
+            const uint8x16_t idx1 = vandq_u8(vorrq_u8(vshlq_n_u8(b0, 4), vshrq_n_u8(b1, 4)), mask63);
+            const uint8x16_t idx2 = vandq_u8(vorrq_u8(vshlq_n_u8(b1, 2), vshrq_n_u8(b2, 6)), mask63);
+            const uint8x16_t idx3 = vandq_u8(b2, mask63);
+            uint8x16x4_t out;
+            out.val[0] = vqtbl4q_u8(tbl, idx0);
+            out.val[1] = vqtbl4q_u8(tbl, idx1);
+            out.val[2] = vqtbl4q_u8(tbl, idx2);
+            out.val[3] = vqtbl4q_u8(tbl, idx3);
+            vst4q_u8((uint8_t *)(dst + o), out);
+            i += 48u;
+            o += 64u;
+        }
+    }
+#endif
     while (i + 3u <= len) {
         const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
         dst[o + 0] = kops_b64_table[(v >> 18) & 63u];
@@ -166,23 +210,70 @@ bool kops_append_rect_edit(kops_encoder *enc,
     return true;
 }
 
+static bool kops_compose_force_verbose(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_VERBOSE_COMPOSE");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static inline char *kops_put_u32(char *p, uint32_t v)
+{
+    char tmp[12];
+    int n = 0;
+    if (v == 0u) {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0u) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
 size_t kops_format_compose_apc(char *dst, size_t dst_cap,
                                uint32_t image_id, uint32_t src_frame, uint32_t dst_frame,
                                int32_t src_x, int32_t src_y,
                                int32_t dst_x, int32_t dst_y,
                                int32_t w, int32_t h)
 {
-    int n;
     if (!dst || dst_cap == 0 || image_id == 0 || src_frame == 0 || dst_frame == 0 || w <= 0 || h <= 0) {
         return 0;
     }
     /* Verified against both Kitty graphics.c & Ghostty graphics_command.zig:
-     * r=src_frame, c=dst_frame, x/y=dst coords, X/Y=src coords, C=1 overwrite. */
-    n = snprintf(dst, dst_cap,
-                 "\x1b_Ga=c,i=%u,r=%u,c=%u,w=%d,h=%d,x=%d,y=%d,X=%d,Y=%d,C=1,q=2\x1b\\",
-                 (unsigned)image_id, (unsigned)src_frame, (unsigned)dst_frame,
-                 (int)w, (int)h, (int)dst_x, (int)dst_y, (int)src_x, (int)src_y);
-    return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+     * r=src_frame, c=dst_frame, x/y=dst coords, X/Y=src coords, C=1 overwrite;
+     * x, y, X, Y default to 0 when omitted. */
+    if (!kops_compose_force_verbose() && dst_cap >= 96u &&
+        src_x >= 0 && src_y >= 0 && dst_x >= 0 && dst_y >= 0) {
+        char *p = dst;
+        memcpy(p, "\x1b_Ga=c,i=", 9u); p += 9u;
+        p = kops_put_u32(p, image_id);
+        memcpy(p, ",r=", 3u); p += 3u; p = kops_put_u32(p, src_frame);
+        memcpy(p, ",c=", 3u); p += 3u; p = kops_put_u32(p, dst_frame);
+        memcpy(p, ",w=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)w);
+        memcpy(p, ",h=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)h);
+        if (dst_x != 0) { memcpy(p, ",x=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)dst_x); }
+        if (dst_y != 0) { memcpy(p, ",y=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)dst_y); }
+        if (src_x != 0) { memcpy(p, ",X=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)src_x); }
+        if (src_y != 0) { memcpy(p, ",Y=", 3u); p += 3u; p = kops_put_u32(p, (uint32_t)src_y); }
+        memcpy(p, ",C=1,q=2\x1b\\", 10u); p += 10u;
+        *p = '\0';
+        return (size_t)(p - dst);
+    }
+    {
+        const int n = snprintf(dst, dst_cap,
+                               "\x1b_Ga=c,i=%u,r=%u,c=%u,w=%d,h=%d,x=%d,y=%d,X=%d,Y=%d,C=1,q=2\x1b\\",
+                               (unsigned)image_id, (unsigned)src_frame, (unsigned)dst_frame,
+                               (int)w, (int)h, (int)dst_x, (int)dst_y, (int)src_x, (int)src_y);
+        return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
+    }
 }
 
 size_t kops_format_animate_select_apc(char *dst, size_t dst_cap,

@@ -254,7 +254,7 @@ static void test_scroll_and_compose_pipeline(void)
     check(kops_encode_frame(enc, 42, f0, f1, w, h, 3, &caps, &apc, &apc_len, &st), "encode scroll 1->2");
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "mode SCROLL_COMPOSE 1->2");
     check_int(st.scroll_dy, 16, "stats scroll_dy == 16");
-    check(strstr(apc, "\x1b_Ga=c,i=42,r=1,c=2,w=640,h=464,x=0,y=16,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=42,r=1,c=2,w=640,h=464,y=16,C=1,q=2\x1b\\") != NULL,
           "a=c r=1->c=2 exact keys");
     check(strstr(apc, "\x1b_Ga=a,i=42,c=2,s=1,q=2\x1b\\") != NULL, "a=a selects frame 2");
     check(st.raw_bytes < len / 4u, "scroll compose raw_bytes << full frame");
@@ -263,7 +263,7 @@ static void test_scroll_and_compose_pipeline(void)
     fill_pattern(f2, w, h, 3, 0, 32);
     check(kops_encode_frame(enc, 42, f1, f2, w, h, 3, &caps, &apc, &apc_len, &st), "encode scroll 2->1");
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "mode SCROLL_COMPOSE 2->1");
-    check(strstr(apc, "\x1b_Ga=c,i=42,r=2,c=1,w=640,h=464,x=0,y=16,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=42,r=2,c=1,w=640,h=464,y=16,C=1,q=2\x1b\\") != NULL,
           "a=c r=2->c=1 ping-pong exact keys");
     check(strstr(apc, "\x1b_Ga=a,i=42,c=1,s=1,q=2\x1b\\") != NULL, "a=a selects frame 1");
 
@@ -402,7 +402,7 @@ static void test_sparse_dark_chart_scroll(void)
     check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "sparse chart uses SCROLL_COMPOSE");
     check_int(st.scroll_dx, -2, "sparse chart stats scroll_dx == -2");
     check_int(st.scroll_dy, 0, "sparse chart stats scroll_dy == 0");
-    check(strstr(apc, "\x1b_Ga=c,i=77,r=1,c=2,w=960,h=600,x=0,y=0,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+    check(strstr(apc, "\x1b_Ga=c,i=77,r=1,c=2,w=960,h=600,C=1,q=2\x1b\\") != NULL,
           "sparse chart emits full-frame base a=c");
     check(st.raw_bytes < (size_t)(780 * 380 * 3) / 4u,
           "sparse chart ROI scroll cuts raw_bytes by > 75%");
@@ -629,9 +629,123 @@ static void test_phase3_stripes_and_zpatches(void)
     }
 }
 
+static void test_base64_parity(void)
+{
+    static const char tbl[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t src[512];
+    char got[1024];
+    char exp[1024];
+    size_t n, i;
+    for (i = 0; i < sizeof(src); ++i) {
+        src[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    }
+    for (n = 0; n <= 300u; ++n) {
+        size_t o = 0;
+        const size_t got_n = kops_base64_encode(src, n, got, sizeof(got));
+        for (i = 0; i + 3u <= n; i += 3u) {
+            const uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];
+            exp[o++] = tbl[(v >> 18) & 63u];
+            exp[o++] = tbl[(v >> 12) & 63u];
+            exp[o++] = tbl[(v >> 6) & 63u];
+            exp[o++] = tbl[v & 63u];
+        }
+        if (i < n) {
+            const uint32_t b0 = src[i];
+            const uint32_t b1 = (i + 1u < n) ? src[i + 1] : 0u;
+            const uint32_t v = (b0 << 16) | (b1 << 8);
+            exp[o++] = tbl[(v >> 18) & 63u];
+            exp[o++] = tbl[(v >> 12) & 63u];
+            exp[o++] = (i + 1u < n) ? tbl[(v >> 6) & 63u] : '=';
+            exp[o++] = '=';
+        }
+        check(got_n == o, "base64 length match");
+        if (o > 0) {
+            check(memcmp(got, exp, o) == 0, "base64 NEON == scalar reference");
+        }
+    }
+}
+
+static bool noop_stripe_render(int64_t stripe_idx, int64_t doc_y0,
+                               int32_t w, int32_t h,
+                               uint8_t *dst_pixels, void *userdata)
+{
+    (void)stripe_idx; (void)doc_y0; (void)userdata;
+    memset(dst_pixels, 0x42, (size_t)w * (size_t)h * 3u);
+    return true;
+}
+
+static void test_adversarial_boundaries(void)
+{
+    char tiny[128];
+    const uint8_t sample[64] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    size_t cap;
+    kops_rect box = { 0, 0, 128, 64 };
+    kops_rect bad_box = { 0, 0, 0, -5 };
+    int32_t dx = 0, dy = 0;
+    float conf = 0.0f;
+
+    /* NULL and zero-capacity guards across all formatters */
+    check(kops_base64_encode(NULL, 10, tiny, sizeof(tiny)) == 0, "b64 NULL src -> 0");
+    check(kops_base64_encode(sample, 10, NULL, sizeof(tiny)) == 0, "b64 NULL dst -> 0");
+    check(kops_base64_encode(sample, 10, tiny, 4) == 0, "b64 undersized cap -> 0");
+    check(kops_format_compose_apc(NULL, 128, 1, 1, 2, 0, 0, 0, 0, 10, 10) == 0, "compose NULL dst");
+    check(kops_format_compose_apc(tiny, sizeof(tiny), 0, 1, 2, 0, 0, 0, 0, 10, 10) == 0, "compose id=0");
+    check(kops_format_compose_apc(tiny, sizeof(tiny), 1, 1, 2, 0, 0, 0, 0, 0, 10) == 0, "compose w=0");
+    check(kops_format_place_crop_apc(NULL, 128, 1, 1, 1, 1, 0, 0, 10, 10, 0, 0, 0) == 0, "place_crop NULL");
+    check(kops_wrap_tmux_dcs(NULL, 10, tiny, sizeof(tiny)) == 0, "tmux wrap NULL");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &bad_box, -4, 0) == 0, "inplace bad box");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &box, 0, 0) == 0, "inplace dx=dy=0");
+    check(kops_emit_inplace_scroll_apcs(tiny, sizeof(tiny), 1, 1, &box, 4, 4) == 0, "inplace diagonal rejected");
+    check(!kops_detect_scroll(NULL, sample, 128, 64, 3, NULL, &dx, &dy, &conf), "detect_scroll NULL");
+    check(!kops_detect_scroll(sample, sample, 16, 16, 5, NULL, &dx, &dy, &conf), "detect_scroll bad bpp");
+
+    /* Sweeping every undersized buffer capacity 0..127 must never OOB write (ASan verified) */
+    for (cap = 0; cap < sizeof(tiny); ++cap) {
+        size_t n1 = kops_format_compose_apc(tiny, cap, 42, 1, 2, 12, 34, 56, 78, 640, 480);
+        size_t n2 = kops_format_place_crop_apc(tiny, cap, 42, 1, 3, 4, 10, 20, 100, 50, 2, 3, 5);
+        size_t n3 = kops_wrap_tmux_dcs("\x1b_Ga=d,d=A\x1b\\", 13u, tiny, cap);
+        check(n1 <= cap && n2 <= cap && n3 <= cap, "formatter never exceeds dst_cap");
+    }
+
+    /* StripeLayer extreme/invalid inputs */
+    {
+        kops_stripe_cfg cfg;
+        kops_stripe_cfg bad;
+        kops_stripe_layer *sl;
+        kops_encoder *enc = kops_encoder_create(1);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stripe_stats st;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.viewport.x = 0; cfg.viewport.y = 0; cfg.viewport.w = 128; cfg.viewport.h = 64;
+        cfg.cell_w = 16; cfg.cell_h = 16; cfg.stripe_px = 32; cfg.keep_screens = 0;
+        cfg.base_image_id = 500; cfg.bpp = 3;
+        sl = kops_stripe_layer_create(&cfg);
+        check(sl != NULL, "stripe layer create keep_screens=0");
+        check(kops_stripe_layer_create(NULL) == NULL, "stripe layer NULL cfg rejected");
+        bad = cfg; bad.viewport.w = 0;
+        check(kops_stripe_layer_create(&bad) == NULL, "stripe layer w=0 rejected");
+        bad = cfg; bad.cell_w = 0;
+        check(kops_stripe_layer_create(&bad) == NULL, "stripe layer cell_w=0 rejected");
+
+        kops_caps_default(&caps);
+        check(kops_stripe_layer_present(sl, enc, -100, 256, noop_stripe_render, NULL, &caps, &apc, &apc_len, &st),
+              "stripe layer negative scroll_y clamped safely");
+        check(kops_stripe_layer_present(sl, enc, 999999, 256, noop_stripe_render, NULL, &caps, &apc, &apc_len, &st),
+              "stripe layer huge scroll_y clamped safely");
+        kops_stripe_layer_destroy(sl);
+        kops_encoder_destroy(enc);
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
+    test_base64_parity();
+    test_adversarial_boundaries();
     test_rect_and_coalesce();
     test_tile_diff_and_xrgb();
     test_compress_roundtrip();
