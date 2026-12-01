@@ -1,5 +1,22 @@
 #include "kops_internal.h"
 
+static bool kops_scroll_disable_fast(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCALAR_SCROLL_FAST");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static inline uint32_t kops_load_rgb24_fast(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v & 0x00FFFFFFu;
+}
+
 /*
  * Fast 1D/2D scroll detector (~15-30 us at 1080p) + shifted multi-rect diff.
  *
@@ -67,31 +84,107 @@ static void kops_col_fingerprints_rowmajor(const uint8_t *fb, int32_t fb_w, int3
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
+    const int32_t safe_end = (x1 > x0) ? (x1 - 1) : x0;
+    const bool use_fast = !kops_scroll_disable_fast();
     /* First sampled row initializes hash + first_px linearly along row memory */
     {
         const uint8_t *row = fb + (size_t)y0 * stride;
         const uint8_t *p = row + (size_t)x0 * (size_t)bpp;
-        for (x = x0; x < x1; ++x, p += bpp) {
-            const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-            first_px[x] = px;
-            trans[x] = 0u;
-            out_h[x] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+        if (use_fast) {
+            for (x = x0; x < safe_end; ++x, p += bpp) {
+                const uint32_t px = kops_load_rgb24_fast(p);
+                first_px[x] = px;
+                trans[x] = 0u;
+                out_h[x] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+            }
+            for (; x < x1; ++x, p += bpp) {
+                const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                first_px[x] = px;
+                trans[x] = 0u;
+                out_h[x] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+            }
+        } else {
+            for (x = x0; x < x1; ++x, p += bpp) {
+                const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                first_px[x] = px;
+                trans[x] = 0u;
+                out_h[x] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+            }
         }
     }
     for (y = y0 + step; y < y1; y += step) {
         const uint8_t *row = fb + (size_t)y * stride;
         const uint8_t *p = row + (size_t)x0 * (size_t)bpp;
-        for (x = x0; x < x1; ++x, p += bpp) {
-            const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-            if (px != first_px[x] && trans[x] < 2u) {
-                trans[x]++;
+        if (use_fast) {
+            for (x = x0; x < safe_end; ++x, p += bpp) {
+                const uint32_t px = kops_load_rgb24_fast(p);
+                trans[x] += (uint8_t)(px != first_px[x] && trans[x] < 2u);
+                out_h[x] = (out_h[x] ^ (uint64_t)px) * 0x100000001b3ULL;
             }
-            out_h[x] = (out_h[x] ^ (uint64_t)px) * 0x100000001b3ULL;
+            for (; x < x1; ++x, p += bpp) {
+                const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                if (px != first_px[x] && trans[x] < 2u) {
+                    trans[x]++;
+                }
+                out_h[x] = (out_h[x] ^ (uint64_t)px) * 0x100000001b3ULL;
+            }
+        } else {
+            for (x = x0; x < x1; ++x, p += bpp) {
+                const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+                if (px != first_px[x] && trans[x] < 2u) {
+                    trans[x]++;
+                }
+                out_h[x] = (out_h[x] ^ (uint64_t)px) * 0x100000001b3ULL;
+            }
         }
     }
     for (x = x0; x < x1; ++x) {
         out_h[x] ^= (out_h[x] >> 33);
         out_ok[x] = (trans[x] >= 2u) ? 1u : 0u;
+    }
+}
+
+static void kops_col_fingerprints_subset_rowmajor(const uint8_t *fb, int32_t fb_w, int32_t bpp,
+                                                  const int32_t *xs, int32_t n_xs,
+                                                  int32_t y0, int32_t y1,
+                                                  uint64_t *out_h, uint8_t *out_ok)
+{
+    const size_t stride = (size_t)fb_w * (size_t)bpp;
+    const int32_t h_span = y1 - y0;
+    const int32_t step = h_span >= 512 ? 4 : (h_span >= 128 ? 2 : 1);
+    uint32_t first_px[256];
+    uint8_t trans[256];
+    int32_t i, y;
+
+    if (n_xs <= 0 || n_xs > 256 || y0 >= y1) {
+        return;
+    }
+    {
+        const uint8_t *row = fb + (size_t)y0 * stride;
+        for (i = 0; i < n_xs; ++i) {
+            const int32_t x = xs[i];
+            const uint8_t *p = row + (size_t)x * (size_t)bpp;
+            const uint32_t px = (x + 1 < fb_w) ? kops_load_rgb24_fast(p)
+                                               : ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            first_px[i] = px;
+            trans[i] = 0u;
+            out_h[i] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+        }
+    }
+    for (y = y0 + step; y < y1; y += step) {
+        const uint8_t *row = fb + (size_t)y * stride;
+        for (i = 0; i < n_xs; ++i) {
+            const int32_t x = xs[i];
+            const uint8_t *p = row + (size_t)x * (size_t)bpp;
+            const uint32_t px = (x + 1 < fb_w) ? kops_load_rgb24_fast(p)
+                                               : ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            trans[i] += (uint8_t)(px != first_px[i] && trans[i] < 2u);
+            out_h[i] = (out_h[i] ^ (uint64_t)px) * 0x100000001b3ULL;
+        }
+    }
+    for (i = 0; i < n_xs; ++i) {
+        out_h[i] ^= (out_h[i] >> 33);
+        out_ok[i] = (trans[i] >= 2u) ? 1u : 0u;
     }
 }
 
@@ -350,13 +443,47 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
             int32_t n_edges = 0;
             const int32_t stride_x = ((ix1 - ix0) >= 96) ? ((ix1 - ix0) / 96) : 1;
 
-            for (x = ix0; x < ix1 && x < max_x; x += stride_x) {
-                if (kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x, &curr_h[x]) && n_edges < 48) {
-                    uint64_t left_h = 0;
-                    const bool left_ok = (x > rx0) &&
-                                         kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x - 1, &left_h);
-                    if (!left_ok || left_h != curr_h[x]) {
-                        edge_cols[n_edges++] = x;
+            if (!kops_scroll_disable_fast()) {
+                int32_t sample_xs[256];
+                uint64_t sample_h[256];
+                uint8_t sample_ok[256];
+                int32_t n_sx = 0;
+                for (x = ix0; x < ix1 && x < max_x && n_sx + 2 <= 256; x += stride_x) {
+                    sample_xs[n_sx++] = x;
+                    if (x > rx0) {
+                        sample_xs[n_sx++] = x - 1;
+                    }
+                }
+                kops_col_fingerprints_subset_rowmajor(curr, fb_w, bpp, sample_xs, n_sx,
+                                                      iy0, iy1, sample_h, sample_ok);
+                {
+                    int32_t si = 0;
+                    for (x = ix0; x < ix1 && x < max_x && si < n_sx; x += stride_x) {
+                        const uint64_t ch_x = sample_h[si];
+                        const uint8_t ok_x = sample_ok[si];
+                        bool left_ok = false;
+                        uint64_t left_h = 0;
+                        si++;
+                        if (x > rx0 && si < n_sx) {
+                            left_h = sample_h[si];
+                            left_ok = sample_ok[si] != 0u;
+                            si++;
+                        }
+                        curr_h[x] = ch_x;
+                        if (ok_x && n_edges < 48 && (!left_ok || left_h != ch_x)) {
+                            edge_cols[n_edges++] = x;
+                        }
+                    }
+                }
+            } else {
+                for (x = ix0; x < ix1 && x < max_x; x += stride_x) {
+                    if (kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x, &curr_h[x]) && n_edges < 48) {
+                        uint64_t left_h = 0;
+                        const bool left_ok = (x > rx0) &&
+                                             kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x - 1, &left_h);
+                        if (!left_ok || left_h != curr_h[x]) {
+                            edge_cols[n_edges++] = x;
+                        }
                     }
                 }
             }
