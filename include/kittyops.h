@@ -175,6 +175,20 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
                                           kops_rect *rects_out, int32_t max_rects,
                                           int32_t *out_count, kops_rect *bbox_out);
 
+/*
+ * Sub-region variant of kops_diff_shifted_rects: pixels inside scroll_roi are
+ * compared against prev shifted by (dx, dy) (marking newly exposed edges inside
+ * scroll_roi dirty), while pixels outside scroll_roi are compared unshifted
+ * against prev(x, y). Pass scroll_roi == NULL for full-frame scroll.
+ */
+kops_diff_outcome kops_diff_shifted_rects_roi(const uint8_t *prev, const uint8_t *curr,
+                                              int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                              const kops_rect *scroll_roi,
+                                              int32_t dx, int32_t dy,
+                                              int32_t tile, float cover_limit,
+                                              kops_rect *rects_out, int32_t max_rects,
+                                              int32_t *out_count, kops_rect *bbox_out);
+
 /* --------------------------------------------------------------------------
  * Compression (libdeflate + zero-copy strided parallel-zlib / zlib-ng / ISA-L)
  * -------------------------------------------------------------------------- */

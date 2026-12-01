@@ -310,6 +310,109 @@ static void test_scroll_and_compose_pipeline(void)
     kops_encoder_destroy(enc);
 }
 
+static void draw_sparse_chart(uint8_t *fb, int32_t w, int32_t h, int32_t shift_x, bool dot_bright)
+{
+    int32_t y, x;
+    /* Dark Tokyo Night card background (#1A1B26) */
+    for (y = 0; y < h; ++y) {
+        for (x = 0; x < w; ++x) {
+            uint8_t *p = fb + ((size_t)y * (size_t)w + (size_t)x) * 3u;
+            p[0] = 0x1A; p[1] = 0x1B; p[2] = 0x26;
+        }
+    }
+    /* Stationary chrome: header bar, left Y-axis ticks, footer */
+    draw_box(fb, w, h, 3, 24, 20, w - 48, 28, 0x2F, 0x33, 0x4D);
+    draw_box(fb, w, h, 3, 24, 120, 56, 380, 0x24, 0x28, 0x3B);
+    draw_box(fb, w, h, 3, 24, h - 46, w - 48, 24, 0x24, 0x28, 0x3B);
+
+    /* Plot well: x in [100, 880), y in [120, 500) */
+    const int32_t px0 = 100, py0 = 120, px1 = 880, py1 = 500;
+    /* 4 subtle horizontal gridlines */
+    for (int g = 0; g <= 4; ++g) {
+        const int32_t gy = py0 + (g * (py1 - py0 - 1)) / 4;
+        for (x = px0; x < px1; ++x) {
+            uint8_t *p = fb + ((size_t)gy * (size_t)w + (size_t)x) * 3u;
+            p[0] = 0x34; p[1] = 0x3A; p[2] = 0x56;
+        }
+    }
+    /* Sparse 3px curve + subtle area fill shifting left by shift_x */
+    for (x = px0; x < px1 - 36; ++x) {
+        const int32_t sx = x - shift_x;
+        /* Smooth multi-frequency wave */
+        const int32_t wave = ((sx * 7) % 180) - 90;
+        const int32_t tri = wave < 0 ? -wave : wave;
+        const int32_t cy = py0 + 130 + tri + ((sx / 37) % 5) * 14;
+        for (y = cy; y < py1 - 1; ++y) {
+            if (y < py0 || y >= py1) { continue; }
+            uint8_t *p = fb + ((size_t)y * (size_t)w + (size_t)x) * 3u;
+            if (y <= cy + 2) {
+                /* Bright rose curve stroke (#F7768E) */
+                p[0] = 0xF7; p[1] = 0x76; p[2] = 0x8E;
+            } else {
+                /* Subtle vertical area gradient */
+                const int32_t dist = y - cy;
+                const int32_t fade = dist < 160 ? (160 - dist) / 4 : 0;
+                p[0] = (uint8_t)(0x1A + fade);
+                p[1] = (uint8_t)(0x1B + fade / 3);
+                p[2] = (uint8_t)(0x26 + fade / 2);
+            }
+        }
+    }
+    /* Pulsing live beacon dot at right edge of plot well */
+    draw_box(fb, w, h, 3, px1 - 24, py0 + 180, 12, 12,
+             dot_bright ? 0xFF : 0xCC, dot_bright ? 0x99 : 0x55, dot_bright ? 0xAA : 0x70);
+}
+
+static void test_sparse_dark_chart_scroll(void)
+{
+    const int32_t w = 960, h = 600;
+    const size_t len = (size_t)w * (size_t)h * 3u;
+    uint8_t *c0 = (uint8_t *)malloc(len);
+    uint8_t *c1 = (uint8_t *)malloc(len);
+    uint8_t *c_static = (uint8_t *)malloc(len);
+    kops_rect plot_roi = { 100, 120, 780, 380 };
+    int32_t dx = 0, dy = 0;
+    float conf = 0.0f;
+    kops_encoder *enc = kops_encoder_create(3);
+    kops_caps caps;
+    const char *apc = NULL;
+    size_t apc_len = 0;
+    kops_stats st;
+
+    kops_caps_default(&caps);
+    draw_sparse_chart(c0, w, h, 0, false);
+    draw_sparse_chart(c1, w, h, -2, true);
+    draw_sparse_chart(c_static, w, h, 0, true);
+
+    /* Sparse dark chart shifting left by -2 px inside ROI must be detected! */
+    check(kops_detect_scroll(c0, c1, w, h, 3, &plot_roi, &dx, &dy, &conf),
+          "detect sparse dark chart horizontal scroll");
+    check_int(dx, -2, "sparse chart dx == -2");
+    check_int(dy, 0, "sparse chart dy == 0");
+
+    /* Non-scrolling dark chart with only a pulsing beacon must NOT report scroll */
+    check(!kops_detect_scroll(c0, c_static, w, h, 3, &plot_roi, &dx, &dy, &conf),
+          "static sparse chart with pulsing dot is not scroll");
+
+    /* Full encoder pipeline on sparse chart must pick ROI-scoped SCROLL_COMPOSE */
+    check(kops_encode_frame(enc, 77, NULL, c0, w, h, 3, &caps, &apc, &apc_len, &st),
+          "sparse chart full frame");
+    check(kops_encode_frame(enc, 77, c0, c1, w, h, 3, &caps, &apc, &apc_len, &st),
+          "sparse chart scroll frame");
+    check_int((int)st.mode, (int)KOPS_MODE_SCROLL_COMPOSE, "sparse chart uses SCROLL_COMPOSE");
+    check_int(st.scroll_dx, -2, "sparse chart stats scroll_dx == -2");
+    check_int(st.scroll_dy, 0, "sparse chart stats scroll_dy == 0");
+    check(strstr(apc, "\x1b_Ga=c,i=77,r=1,c=2,w=960,h=600,x=0,y=0,X=0,Y=0,C=1,q=2\x1b\\") != NULL,
+          "sparse chart emits full-frame base a=c");
+    check(st.raw_bytes < (size_t)(780 * 380 * 3) / 4u,
+          "sparse chart ROI scroll cuts raw_bytes by > 75%");
+
+    free(c0);
+    free(c1);
+    free(c_static);
+    kops_encoder_destroy(enc);
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
@@ -317,6 +420,7 @@ int main(void)
     test_tile_diff_and_xrgb();
     test_compress_roundtrip();
     test_scroll_and_compose_pipeline();
+    test_sparse_dark_chart_scroll();
     if (failures > 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -49,7 +49,7 @@ static inline bool kops_col_fingerprint(const uint8_t *fb, int32_t fb_w, int32_t
 {
     const size_t stride = (size_t)fb_w * (size_t)bpp;
     const int32_t h_span = y1 - y0;
-    const int32_t step = h_span >= 256 ? 8 : (h_span >= 64 ? 4 : 2);
+    const int32_t step = h_span >= 512 ? 4 : (h_span >= 128 ? 2 : 1);
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     uint32_t first_px = 0;
     int32_t transitions = 0;
@@ -66,7 +66,7 @@ static inline bool kops_col_fingerprint(const uint8_t *fb, int32_t fb_w, int32_t
         h = (h ^ (uint64_t)px) * 0x100000001b3ULL;
     }
     *out_hash = h ^ (h >> 33);
-    return transitions >= 3;
+    return transitions >= 2;
 }
 
 static float kops_verify_shift(const uint8_t *prev, const uint8_t *curr,
@@ -83,13 +83,14 @@ static float kops_verify_shift(const uint8_t *prev, const uint8_t *curr,
     const int32_t oh = oy1 - oy0;
     int32_t s, x;
     size_t matched = 0, total = 0;
-    const int32_t xstep = ow >= 256 ? 8 : 4;
+    const int32_t n_rows = (oh >= 64) ? 32 : 16;
+    const int32_t xstep = ow >= 512 ? 4 : (ow >= 128 ? 2 : 1);
 
     if (ow < 32 || oh < 32) {
         return 0.0f;
     }
-    for (s = 0; s < 16; ++s) {
-        const int32_t cy = oy0 + ((s * oh) / 16);
+    for (s = 0; s < n_rows; ++s) {
+        const int32_t cy = oy0 + ((s * oh) / n_rows);
         const int32_t py = cy - dy;
         const uint8_t *crow = curr + (size_t)cy * stride;
         const uint8_t *prow = prev + (size_t)py * stride;
@@ -107,6 +108,21 @@ static float kops_verify_shift(const uint8_t *prev, const uint8_t *curr,
         }
     }
     return total > 0 ? (float)((double)matched / (double)total) : 0.0f;
+}
+
+static inline bool kops_shift_accept(float conf, float zero_conf)
+{
+    const float zero_mis = 1.0f - zero_conf;
+    const float cand_mis = 1.0f - conf;
+    if (conf < 0.60f) {
+        return false;
+    }
+    /* Dense scene: classic +15% absolute improvement over unshifted (0,0) */
+    if (conf > zero_conf + 0.15f) {
+        return true;
+    }
+    /* Sparse dark/light scene (charts, terminals, TUIs): shifting cuts mismatches by >= 55% */
+    return (zero_mis >= 0.01f) && (cand_mis <= zero_mis * 0.45f);
 }
 
 bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
@@ -147,9 +163,9 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
     iy0 = ry0 + rh / 8;
     iy1 = ry1 - rh / 8;
 
-    /* Quick reject: if > 85% of pixels are already identical at (0,0), not a scroll. */
+    /* Quick reject: if >= 99.5% of pixels are already identical at (0,0), not a scroll. */
     zero_conf = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, 0, 0);
-    if (zero_conf >= 0.85f) {
+    if (zero_conf >= 0.995f) {
         return false;
     }
 
@@ -247,7 +263,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
             if (best_vi >= 0) {
                 const int32_t dy = votes_dy[best_vi];
                 const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, 0, dy);
-                if (c > best_conf) {
+                if (c > zero_conf && c > best_conf) {
                     best_conf = c;
                     cand_dx = 0;
                     cand_dy = dy;
@@ -256,8 +272,9 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
         }
     }
 
-    /* --- 2. Horizontal scroll search (dx) if vertical wasn't a clear hit --- */
-    if (best_conf < 0.65f) {
+    /* --- 2. Horizontal scroll search (dx) unless vertical was already a decisive hit --- */
+    if (!(cand_dy != 0 && kops_shift_accept(best_conf, zero_conf) &&
+          (1.0f - best_conf) <= (1.0f - zero_conf) * 0.25f)) {
         uint64_t prev_h[4096];
         uint8_t prev_ok[4096];
         const int32_t max_x = (fb_w <= 4096) ? fb_w : 4096;
@@ -343,7 +360,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
             if (best_vi >= 0) {
                 const int32_t dx = votes_dx[best_vi];
                 const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, dx, 0);
-                if (c > best_conf) {
+                if (c > zero_conf && c > best_conf) {
                     best_conf = c;
                     cand_dx = dx;
                     cand_dy = 0;
@@ -352,7 +369,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
         }
     }
 
-    if ((cand_dx != 0 || cand_dy != 0) && best_conf >= 0.60f && best_conf > zero_conf + 0.15f) {
+    if ((cand_dx != 0 || cand_dy != 0) && kops_shift_accept(best_conf, zero_conf)) {
         if (out_dx) { *out_dx = cand_dx; }
         if (out_dy) { *out_dy = cand_dy; }
         if (out_confidence) { *out_confidence = best_conf; }
@@ -368,6 +385,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
  */
 static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
                                       int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                      int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1,
                                       int32_t dx, int32_t dy,
                                       int32_t tile, int32_t tiles_x,
                                       int32_t ty, int32_t th,
@@ -376,6 +394,7 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
     const size_t stride = (size_t)fb_w * (size_t)bpp;
     int32_t tx_idx;
     int32_t dirty_count = 0;
+    (void)fb_h;
 
     for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
         const int32_t tx = tx_idx * tile;
@@ -386,33 +405,60 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
 
         for (ry = 0; ry < th; ++ry) {
             const int32_t cy = ty + ry;
-            const int32_t py = cy - dy;
-            if (py < 0 || py >= fb_h) {
-                tile_dirty = true;
-                if (ry < sy0) { sy0 = ry; }
-                sy1 = ry + 1;
-                sx0 = 0;
-                sx1 = tw;
-                continue;
-            }
-            {
-                const uint8_t *crow = curr + (size_t)cy * stride;
-                const uint8_t *prow = prev + (size_t)py * stride;
-                const int32_t px0 = tx - dx;
-                const int32_t px1 = px0 + tw;
-                if (px0 >= 0 && px1 <= fb_w) {
-                    const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
-                    const uint8_t *pp = prow + (size_t)px0 * (size_t)bpp;
-                    if (memcmp(cp, pp, (size_t)tw * (size_t)bpp) == 0) {
-                        continue;
+            const uint8_t *crow = curr + (size_t)cy * stride;
+            const bool row_in_roi = (cy >= ry0 && cy < ry1);
+
+            if (!row_in_roi || tx + tw <= rx0 || tx >= rx1) {
+                /* Entire tile row lies outside scroll_roi: compare unshifted against prev. */
+                const uint8_t *prow = prev + (size_t)cy * stride;
+                const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
+                const uint8_t *pp = prow + (size_t)tx * (size_t)bpp;
+                int32_t lx;
+                if (memcmp(cp, pp, (size_t)tw * (size_t)bpp) == 0) {
+                    continue;
+                }
+                for (lx = 0; lx < tw; ++lx) {
+                    const uint8_t *cpx = cp + (size_t)lx * (size_t)bpp;
+                    const uint8_t *ppx = pp + (size_t)lx * (size_t)bpp;
+                    if (cpx[0] != ppx[0] || cpx[1] != ppx[1] || cpx[2] != ppx[2] ||
+                        (bpp == 4 && cpx[3] != ppx[3])) {
+                        tile_dirty = true;
+                        if (ry < sy0) { sy0 = ry; }
+                        sy1 = ry + 1;
+                        if (lx < sx0) { sx0 = lx; }
+                        if (lx + 1 > sx1) { sx1 = lx + 1; }
                     }
                 }
+                continue;
+            }
+
+            if (tx >= rx0 && tx + tw <= rx1) {
+                /* Entire tile row lies inside scroll_roi: compare shifted against prev. */
+                const int32_t py = cy - dy;
+                if (py < ry0 || py >= ry1) {
+                    tile_dirty = true;
+                    if (ry < sy0) { sy0 = ry; }
+                    sy1 = ry + 1;
+                    sx0 = 0;
+                    sx1 = tw;
+                    continue;
+                }
                 {
+                    const uint8_t *prow = prev + (size_t)py * stride;
+                    const int32_t px0 = tx - dx;
+                    const int32_t px1 = px0 + tw;
                     int32_t lx;
+                    if (px0 >= rx0 && px1 <= rx1) {
+                        const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
+                        const uint8_t *pp = prow + (size_t)px0 * (size_t)bpp;
+                        if (memcmp(cp, pp, (size_t)tw * (size_t)bpp) == 0) {
+                            continue;
+                        }
+                    }
                     for (lx = 0; lx < tw; ++lx) {
                         const int32_t cx = tx + lx;
                         const int32_t px = cx - dx;
-                        bool diff = (px < 0 || px >= fb_w);
+                        bool diff = (px < rx0 || px >= rx1);
                         if (!diff) {
                             const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
                             const uint8_t *pp = prow + (size_t)px * (size_t)bpp;
@@ -426,6 +472,41 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
                             if (lx < sx0) { sx0 = lx; }
                             if (lx + 1 > sx1) { sx1 = lx + 1; }
                         }
+                    }
+                }
+                continue;
+            }
+
+            /* Tile row straddles left or right edge of scroll_roi: per-pixel dispatch. */
+            {
+                const int32_t py = cy - dy;
+                const uint8_t *prow_same = prev + (size_t)cy * stride;
+                const uint8_t *prow_shift = (py >= ry0 && py < ry1) ? (prev + (size_t)py * stride) : NULL;
+                int32_t lx;
+                for (lx = 0; lx < tw; ++lx) {
+                    const int32_t cx = tx + lx;
+                    bool diff;
+                    if (cx >= rx0 && cx < rx1) {
+                        const int32_t px = cx - dx;
+                        diff = (!prow_shift || px < rx0 || px >= rx1);
+                        if (!diff) {
+                            const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                            const uint8_t *pp = prow_shift + (size_t)px * (size_t)bpp;
+                            diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                                    (bpp == 4 && cp[3] != pp[3]));
+                        }
+                    } else {
+                        const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                        const uint8_t *pp = prow_same + (size_t)cx * (size_t)bpp;
+                        diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                                (bpp == 4 && cp[3] != pp[3]));
+                    }
+                    if (diff) {
+                        tile_dirty = true;
+                        if (ry < sy0) { sy0 = ry; }
+                        sy1 = ry + 1;
+                        if (lx < sx0) { sx0 = lx; }
+                        if (lx + 1 > sx1) { sx1 = lx + 1; }
                     }
                 }
             }
@@ -446,7 +527,7 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
 typedef struct kops_par_shift_ctx {
     const uint8_t *prev;
     const uint8_t *curr;
-    int32_t fb_w, fb_h, bpp, dx, dy, tile, tiles_x, num_bands, n_workers;
+    int32_t fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, dx, dy, tile, tiles_x, num_bands, n_workers;
     uint32_t *all_spans;
     int32_t *band_counts;
 } kops_par_shift_ctx;
@@ -462,22 +543,25 @@ static void kops_par_shift_worker(void *arg, size_t widx)
         const int32_t th = (ty + ctx->tile <= ctx->fb_h) ? ctx->tile : (ctx->fb_h - ty);
         ctx->band_counts[b] = kops_diff_shifted_band(
             ctx->prev, ctx->curr, ctx->fb_w, ctx->fb_h, ctx->bpp,
+            ctx->rx0, ctx->ry0, ctx->rx1, ctx->ry1,
             ctx->dx, ctx->dy, ctx->tile, ctx->tiles_x, ty, th,
             ctx->all_spans + (size_t)b * (size_t)ctx->tiles_x);
     }
 }
 
-kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *curr,
-                                          int32_t fb_w, int32_t fb_h, int32_t bpp,
-                                          int32_t dx, int32_t dy,
-                                          int32_t tile, float cover_limit,
-                                          kops_rect *rects_out, int32_t max_rects,
-                                          int32_t *out_count, kops_rect *bbox_out)
+kops_diff_outcome kops_diff_shifted_rects_roi(const uint8_t *prev, const uint8_t *curr,
+                                              int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                              const kops_rect *scroll_roi,
+                                              int32_t dx, int32_t dy,
+                                              int32_t tile, float cover_limit,
+                                              kops_rect *rects_out, int32_t max_rects,
+                                              int32_t *out_count, kops_rect *bbox_out)
 {
     uint32_t stack_spans[4096];
     int32_t stack_counts[256];
     uint32_t *all_spans = stack_spans;
     int32_t *band_counts = stack_counts;
+    int32_t rx0 = 0, ry0 = 0, rx1 = fb_w, ry1 = fb_h;
     int32_t tiles_x, num_bands;
     size_t total_tiles;
     kops_rect acc[64];
@@ -495,6 +579,16 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
     if (dx == 0 && dy == 0) {
         return kops_tile_diff_rects(prev, curr, fb_w, fb_h, bpp, tile, cover_limit,
                                     rects_out, max_rects, out_count, bbox_out);
+    }
+    if (scroll_roi) {
+        if (scroll_roi->x > rx0) { rx0 = scroll_roi->x; }
+        if (scroll_roi->y > ry0) { ry0 = scroll_roi->y; }
+        if (scroll_roi->x + scroll_roi->w < rx1) { rx1 = scroll_roi->x + scroll_roi->w; }
+        if (scroll_roi->y + scroll_roi->h < ry1) { ry1 = scroll_roi->y + scroll_roi->h; }
+        if (rx1 <= rx0 || ry1 <= ry0) {
+            return kops_tile_diff_rects(prev, curr, fb_w, fb_h, bpp, tile, cover_limit,
+                                        rects_out, max_rects, out_count, bbox_out);
+        }
     }
     if (tile > 128) { tile = 128; }
 
@@ -520,6 +614,10 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
         ctx.fb_w = fb_w;
         ctx.fb_h = fb_h;
         ctx.bpp = bpp;
+        ctx.rx0 = rx0;
+        ctx.ry0 = ry0;
+        ctx.rx1 = rx1;
+        ctx.ry1 = ry1;
         ctx.dx = dx;
         ctx.dy = dy;
         ctx.tile = tile;
@@ -534,7 +632,8 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
             const int32_t ty = b * tile;
             const int32_t th = (ty + tile <= fb_h) ? tile : (fb_h - ty);
             band_counts[b] = kops_diff_shifted_band(
-                prev, curr, fb_w, fb_h, bpp, dx, dy, tile, tiles_x, ty, th,
+                prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1,
+                dx, dy, tile, tiles_x, ty, th,
                 all_spans + (size_t)b * (size_t)tiles_x);
         }
     }
@@ -641,4 +740,16 @@ kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *cu
         }
     }
     return KOPS_DIFF_RECT;
+}
+
+kops_diff_outcome kops_diff_shifted_rects(const uint8_t *prev, const uint8_t *curr,
+                                          int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                          int32_t dx, int32_t dy,
+                                          int32_t tile, float cover_limit,
+                                          kops_rect *rects_out, int32_t max_rects,
+                                          int32_t *out_count, kops_rect *bbox_out)
+{
+    return kops_diff_shifted_rects_roi(prev, curr, fb_w, fb_h, bpp, NULL,
+                                       dx, dy, tile, cover_limit,
+                                       rects_out, max_rects, out_count, bbox_out);
 }
