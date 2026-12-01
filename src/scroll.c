@@ -43,6 +43,58 @@ static inline bool kops_row_fingerprint(const uint8_t *fb, int32_t fb_w, int32_t
     return transitions >= 3;
 }
 
+static bool kops_scroll_force_colmajor(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_COLMAJOR_SCROLL");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static void kops_col_fingerprints_rowmajor(const uint8_t *fb, int32_t fb_w, int32_t bpp,
+                                           int32_t x0, int32_t x1, int32_t y0, int32_t y1,
+                                           uint64_t *out_h, uint8_t *out_ok)
+{
+    const size_t stride = (size_t)fb_w * (size_t)bpp;
+    const int32_t h_span = y1 - y0;
+    const int32_t step = h_span >= 512 ? 4 : (h_span >= 128 ? 2 : 1);
+    uint32_t first_px[4096];
+    uint8_t trans[4096];
+    int32_t x, y;
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    /* First sampled row initializes hash + first_px linearly along row memory */
+    {
+        const uint8_t *row = fb + (size_t)y0 * stride;
+        const uint8_t *p = row + (size_t)x0 * (size_t)bpp;
+        for (x = x0; x < x1; ++x, p += bpp) {
+            const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+            first_px[x] = px;
+            trans[x] = 0u;
+            out_h[x] = (0x9e3779b97f4a7c15ULL ^ (uint64_t)px) * 0x100000001b3ULL;
+        }
+    }
+    for (y = y0 + step; y < y1; y += step) {
+        const uint8_t *row = fb + (size_t)y * stride;
+        const uint8_t *p = row + (size_t)x0 * (size_t)bpp;
+        for (x = x0; x < x1; ++x, p += bpp) {
+            const uint32_t px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+            if (px != first_px[x] && trans[x] < 2u) {
+                trans[x]++;
+            }
+            out_h[x] = (out_h[x] ^ (uint64_t)px) * 0x100000001b3ULL;
+        }
+    }
+    for (x = x0; x < x1; ++x) {
+        out_h[x] ^= (out_h[x] >> 33);
+        out_ok[x] = (trans[x] >= 2u) ? 1u : 0u;
+    }
+}
+
 static inline bool kops_col_fingerprint(const uint8_t *fb, int32_t fb_w, int32_t bpp,
                                         int32_t y0, int32_t y1, int32_t x,
                                         uint64_t *out_hash)
@@ -284,8 +336,13 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
         int32_t n_votes = 0;
         const int32_t max_dx = rw / 3;
 
-        for (x = rx0; x < rx1 && x < max_x; ++x) {
-            prev_ok[x] = kops_col_fingerprint(prev, fb_w, bpp, iy0, iy1, x, &prev_h[x]) ? 1u : 0u;
+        const int32_t x_end = (rx1 < max_x) ? rx1 : max_x;
+        if (!kops_scroll_force_colmajor()) {
+            kops_col_fingerprints_rowmajor(prev, fb_w, bpp, rx0, x_end, iy0, iy1, prev_h, prev_ok);
+        } else {
+            for (x = rx0; x < x_end; ++x) {
+                prev_ok[x] = kops_col_fingerprint(prev, fb_w, bpp, iy0, iy1, x, &prev_h[x]) ? 1u : 0u;
+            }
         }
         {
             uint64_t curr_h[4096];
