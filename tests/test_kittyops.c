@@ -741,16 +741,399 @@ static void test_adversarial_boundaries(void)
     }
 }
 
+static void test_min_bloat_clustering_and_roi_diff(void)
+{
+    /* 1. Two distant sparse bursts (> 64 and > 256 rects) must cluster cleanly
+     *    without collapsing into one giant bounding box, and cover 100% of inputs. */
+    kops_rect sparks[300];
+    kops_rect out[16];
+    int32_t i, j, cn;
+    size_t total_px = 0;
+    for (i = 0; i < 150; ++i) {
+        sparks[i].x = 80 + (i % 15) * 14;
+        sparks[i].y = 80 + (i / 15) * 14;
+        sparks[i].w = 6;
+        sparks[i].h = 6;
+    }
+    for (i = 0; i < 150; ++i) {
+        sparks[150 + i].x = 640 + (i % 15) * 14;
+        sparks[150 + i].y = 700 + (i / 15) * 14;
+        sparks[150 + i].w = 6;
+        sparks[150 + i].h = 6;
+    }
+    cn = kops_coalesce_rects(960, 1080, sparks, 300, 4, 0u, out, 14);
+    check(cn >= 2 && cn <= 14, "min-bloat clustering keeps disjoint bursts separate");
+    for (j = 0; j < cn; ++j) {
+        total_px += (size_t)out[j].w * (size_t)out[j].h;
+    }
+    /* Single union bbox would be ~770x760 = 585,200 px; two bursts are ~90,000 px. */
+    check(total_px < 200000u, "min-bloat clustering avoids single-bbox explosion");
+    for (i = 0; i < 300; ++i) {
+        bool covered = false;
+        for (j = 0; j < cn; ++j) {
+            if (sparks[i].x >= out[j].x &&
+                sparks[i].y >= out[j].y &&
+                sparks[i].x + sparks[i].w <= out[j].x + out[j].w &&
+                sparks[i].y + sparks[i].h <= out[j].y + out[j].h) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            check(false, "every spark covered after >256 overflow clustering");
+            break;
+        }
+    }
+
+    /* 2. ROI-scoped kops_convert_xrgb_and_diff_roi: 100 sparse dots inside a
+     *    600x800 ROI on a 949x1080 surface must carve tight clusters in FB coords
+     *    and never touch scratch pixels outside the ROI. */
+    {
+        const int32_t W = 949, H = 1080;
+        const size_t xrgb_sz = (size_t)W * (size_t)H * 4u;
+        const size_t rgb_sz = (size_t)W * (size_t)H * 3u;
+        uint8_t *src = (uint8_t *)calloc(1, xrgb_sz);
+        uint8_t *scratch = (uint8_t *)calloc(1, rgb_sz);
+        kops_rect roi = { 100, 120, 660, 820 };
+        kops_rect drects[14];
+        kops_rect bbox;
+        int32_t dn = 0;
+        kops_diff_outcome oc;
+        check(src != NULL && scratch != NULL, "alloc ROI diff test buffers");
+        if (src && scratch) {
+            /* Mark a pixel OUTSIDE roi in src so we verify ROI does not scan/write it */
+            src[(size_t)(10 * W + 10) * 4u + 2u] = 0xABu;
+            /* Place 80 sparse 4x4 sparks in two distant clusters inside roi (> 64 spans!) */
+            for (i = 0; i < 40; ++i) {
+                int32_t sx = 120 + (i % 8) * 35;
+                int32_t sy = 140 + (i / 8) * 35;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 2u] = 0xFFu;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 1u] = 0x80u;
+            }
+            for (i = 0; i < 40; ++i) {
+                int32_t sx = 460 + (i % 8) * 35;
+                int32_t sy = 680 + (i / 8) * 35;
+                src[((size_t)sy * (size_t)W + (size_t)sx) * 4u + 0u] = 0xFFu;
+            }
+            oc = kops_convert_xrgb_and_diff_roi(src, W * 4, scratch, W, H, false,
+                                                &roi, 32, 0.45f, drects, 14, &dn, &bbox);
+            check(oc == KOPS_DIFF_RECT, "ROI sparse dots return KOPS_DIFF_RECT");
+            check(dn >= 2 && dn <= 14, "ROI diff produces 2..14 tight clusters");
+            check(scratch[(size_t)(10 * W + 10) * 3u + 0u] == 0u, "pixel outside ROI untouched");
+            check(scratch[(size_t)(140 * W + 120) * 3u + 0u] == 0xFFu, "pixel inside ROI converted");
+            {
+                size_t area_sum = 0;
+                for (j = 0; j < dn; ++j) {
+                    check(drects[j].x >= roi.x && drects[j].y >= roi.y &&
+                          drects[j].x + drects[j].w <= roi.x + roi.w &&
+                          drects[j].y + drects[j].h <= roi.y + roi.h,
+                          "ROI output rects stay in FB-space ROI bounds");
+                    area_sum += (size_t)drects[j].w * (size_t)drects[j].h;
+                }
+                check(area_sum < 180000u, "ROI diff area far smaller than 660x820 ROI");
+            }
+        }
+        free(src);
+        free(scratch);
+    }
+}
+
+static void test_scroll_hint_and_multiseg(void)
+{
+    const int32_t W = 640, H = 360;
+    const size_t stride = (size_t)W * 3u;
+    const size_t sz = stride * (size_t)H;
+    uint8_t *prev = (uint8_t *)malloc(sz);
+    uint8_t *curr = (uint8_t *)malloc(sz);
+    uint32_t rng = 0x12345678u;
+    int32_t x, y;
+    int32_t dx = 0, dy = 0;
+    float conf = 0.0f;
+
+    check(prev != NULL && curr != NULL, "alloc scroll hint/multiseg buffers");
+    if (!prev || !curr) {
+        free(prev);
+        free(curr);
+        return;
+    }
+
+    for (y = 0; y < H; ++y) {
+        for (x = 0; x < W; ++x) {
+            rng = rng * 1664525u + 1013904223u;
+            prev[(size_t)y * stride + (size_t)x * 3u + 0u] = (uint8_t)((x * 3 + y * 5 + (int)(rng >> 24)) & 0xFF);
+            prev[(size_t)y * stride + (size_t)x * 3u + 1u] = (uint8_t)((x * 7 + y * 2) & 0xFF);
+            prev[(size_t)y * stride + (size_t)x * 3u + 2u] = (uint8_t)((x + y * 9) & 0xFF);
+        }
+    }
+
+    /* 1. Seed temporal hint at dx=-14, then shift by dx=-15 (±1 jitter must pick exact -15) */
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride, prev + (size_t)y * stride + 14u * 3u, (size_t)(W - 14) * 3u);
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "detect dx=-14");
+    check_int(dx, -14, "exact dx == -14");
+    check_int(dy, 0, "exact dy == 0");
+
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride, prev + (size_t)y * stride + 15u * 3u, (size_t)(W - 15) * 3u);
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "detect jittered dx=-15");
+    check_int(dx, -15, "jittered hint picks exact dx == -15");
+    check_int(dy, 0, "jittered hint dy == 0");
+
+    /* 1b. Alternating 1x <-> 2x step (e.g. live chart dx=+4 <-> +8) must stay exact */
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride + 4u * 3u, prev + (size_t)y * stride, (size_t)(W - 4) * 3u);
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "detect dx=+4");
+    check_int(dx, 4, "exact dx == +4");
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride + 8u * 3u, prev + (size_t)y * stride, (size_t)(W - 8) * 3u);
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "detect 2x step dx=+8");
+    check_int(dx, 8, "wide hint picks exact 2x dx == +8");
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride + 4u * 3u, prev + (size_t)y * stride, (size_t)(W - 4) * 3u);
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "detect 1/2x recovery dx=+4");
+    check_int(dx, 4, "wide hint recovers exact dx == +4");
+
+    /* 2. Multi-segment fallback: full-width animated banner across top half breaks monolithic
+     *    column hashes, while bottom half stays clean and detects horizontal scroll dx=-12. */
+    memcpy(curr, prev, sz);
+    for (y = 0; y < H; ++y) {
+        memmove(curr + (size_t)y * stride, prev + (size_t)y * stride + 12u * 3u, (size_t)(W - 12) * 3u);
+    }
+    for (y = 80; y < 120; ++y) {
+        for (x = 0; x < W; ++x) {
+            curr[(size_t)y * stride + (size_t)x * 3u + 0u] ^= 0x5Au;
+        }
+    }
+    check(kops_detect_scroll(prev, curr, W, H, 3, NULL, &dx, &dy, &conf), "multiseg detect dx=-12 with top HUD");
+    check_int(dx, -12, "multiseg exact dx == -12");
+    check_int(dy, 0, "multiseg exact dy == 0");
+
+    /* 3. Row-major kops_diff_shifted_rects_roi covers both shifted ROI edge and outside-ROI change */
+    {
+        kops_rect roi = { 64, 64, W - 128, H - 128 };
+        kops_rect rects[12];
+        kops_rect bbox;
+        int32_t n = 0;
+        kops_diff_outcome oc;
+        memcpy(curr, prev, sz);
+        for (y = roi.y; y < roi.y + roi.h; ++y) {
+            memmove(curr + (size_t)y * stride + (size_t)roi.x * 3u,
+                    prev + (size_t)y * stride + (size_t)(roi.x + 8) * 3u,
+                    (size_t)(roi.w - 8) * 3u);
+            memset(curr + (size_t)y * stride + (size_t)(roi.x + roi.w - 8) * 3u, 0xEE, 8u * 3u);
+        }
+        /* Mutate 1 pixel OUTSIDE roi to verify row-major outside-ROI detection */
+        curr[(size_t)10 * stride + 10u * 3u] ^= 0xFFu;
+        oc = kops_diff_shifted_rects_roi(prev, curr, W, H, 3, &roi, -8, 0, 32, 0.90f,
+                                         rects, 12, &n, &bbox);
+        check(oc == KOPS_DIFF_RECT && n >= 2, "row-major shifted diff finds exposed edge + outside pixel");
+    }
+
+    /* 4. Multi-band full-frame a=f + adaptive raw bypass on incompressible noise */
+    {
+        const int32_t W2 = 640, H2 = 360;
+        const size_t sz2 = (size_t)W2 * (size_t)H2 * 3u;
+        uint8_t *a0 = (uint8_t *)calloc(1, sz2);
+        uint8_t *a1 = (uint8_t *)malloc(sz2);
+        kops_encoder *enc = kops_encoder_create(3);
+        kops_caps caps;
+        const char *apc = NULL;
+        size_t apc_len = 0;
+        kops_stats st;
+        size_t bi;
+        uint32_t prng = 0xCAFEBABEu;
+        check(a0 != NULL && a1 != NULL && enc != NULL, "alloc multiband test");
+        if (a0 && a1 && enc) {
+            for (bi = 0; bi < sz2; ++bi) {
+                prng = prng * 1664525u + 1013904223u;
+                a1[bi] = (uint8_t)(prng >> 24);
+            }
+            kops_caps_default(&caps);
+            caps.shm = false;
+            caps.allow_scroll_compose = false;
+            caps.max_escape_bytes = 262144u;
+            check(kops_encode_frame(enc, 77, NULL, a0, W2, H2, 3, &caps, &apc, &apc_len, &st), "multiband init");
+            check(kops_encode_frame(enc, 77, a0, a1, W2, H2, 3, &caps, &apc, &apc_len, &st), "multiband noise full");
+            check(apc_len > 0 && strstr(apc, "a=f,") != NULL, "multiband emits a=f bands");
+            /* Incompressible noise must bypass o=z rather than expanding */
+            check(strstr(apc, ",o=z,") == NULL, "incompressible bands bypass o=z");
+        }
+        kops_encoder_destroy(enc);
+        free(a0);
+        free(a1);
+    }
+
+    free(prev);
+    free(curr);
+}
+
+static void test_par_hash64(void)
+{
+    const size_t sizes[] = { 0u, 1u, 7u, 63u, 64u, 65u, 4099u, 600000u, 2764800u };
+    size_t si;
+    for (si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        const size_t n = sizes[si];
+        uint8_t *buf = n > 0 ? (uint8_t *)malloc(n) : NULL;
+        uint64_t h1, h2;
+        size_t i;
+        if (n > 0) {
+            check(buf != NULL, "alloc par hash buf");
+            if (!buf) {
+                continue;
+            }
+            for (i = 0; i < n; ++i) {
+                buf[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+            }
+        }
+        h1 = kops_fast_hash64(buf, n);
+        h2 = kops_fast_hash64(buf, n);
+        check(h1 == h2, "kops_fast_hash64 deterministic across calls");
+        if (n > 0) {
+            const size_t probes[3] = { 0u, n / 2u, n - 1u };
+            int p;
+            for (p = 0; p < 3; ++p) {
+                const size_t idx = probes[p];
+                buf[idx] ^= 0x01u;
+                check(kops_fast_hash64(buf, n) != h1, "kops_fast_hash64 detects single-bit flip");
+                buf[idx] ^= 0x01u;
+            }
+            check(kops_fast_hash64(buf, n) == h1, "kops_fast_hash64 restores after flip");
+        }
+        free(buf);
+    }
+}
+
+static void test_simd_tmux_wrap(void)
+{
+    /* Verify single-pass NEON64 kops_wrap_tmux_dcs against exact reference across
+     * all ESC offsets (0..31), boundaries, tight dst_cap, and 128 KB APC payload. */
+    const size_t payload_len = 131072u;
+    char *in = (char *)malloc(payload_len + 64u);
+    char *out = (char *)malloc(payload_len * 2u + 128u);
+    char *ref = (char *)malloc(payload_len * 2u + 128u);
+    size_t off;
+    check(in != NULL && out != NULL && ref != NULL, "alloc tmux wrap test");
+    if (!in || !out || !ref) {
+        free(in); free(out); free(ref);
+        return;
+    }
+
+    for (off = 0; off < 40u; ++off) {
+        const size_t n = 64u + off;
+        size_t i, ro = 0, got;
+        memset(in, 'A', n);
+        in[0] = '\x1b';
+        in[off] = '\x1b';
+        in[n - 2u] = '\x1b';
+        in[n - 1u] = '\\';
+
+        memcpy(ref, "\x1bPtmux;", 7u);
+        ro = 7u;
+        for (i = 0; i < n; ++i) {
+            if ((unsigned char)in[i] == 0x1bu) { ref[ro++] = '\x1b'; }
+            ref[ro++] = in[i];
+        }
+        ref[ro++] = '\x1b';
+        ref[ro++] = '\\';
+
+        got = kops_wrap_tmux_dcs(in, n, out, ro);
+        check(got == ro && memcmp(out, ref, ro) == 0, "tmux wrap exact at tight dst_cap");
+        check(kops_wrap_tmux_dcs(in, n, out, ro - 1u) == 0u, "tmux wrap rejects dst_cap = exact - 1");
+    }
+
+    /* Large realistic 128 KB Kitty APC with ESC at start and end */
+    memcpy(in, "\x1b_Ga=f,i=1,q=2;", 15u);
+    memset(in + 15u, 'B', payload_len - 17u);
+    in[payload_len - 2u] = '\x1b';
+    in[payload_len - 1u] = '\\';
+    {
+        const size_t expect = payload_len + 9u + 2u;
+        const size_t got = kops_wrap_tmux_dcs(in, payload_len, out, expect + 16u);
+        check(got == expect, "tmux wrap 128KB APC exact length");
+        check(memcmp(out, "\x1bPtmux;\x1b\x1b_Ga=f,i=1,q=2;", 23u) == 0, "tmux wrap 128KB prefix");
+        check(memcmp(out + got - 5u, "\x1b\x1b\\\x1b\\", 5u) == 0, "tmux wrap 128KB suffix");
+    }
+
+    free(in);
+    free(out);
+    free(ref);
+}
+
+static void test_par_base64_parity(void)
+{
+    const size_t sizes[] = { 524288u, 524289u, 524290u, 1200001u };
+    size_t si;
+    for (si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        const size_t n = sizes[si];
+        const size_t b64n = kops_base64_encoded_len(n);
+        uint8_t *raw = (uint8_t *)malloc(n);
+        char *got = (char *)malloc(b64n + 1u);
+        size_t i, enc;
+        check(raw != NULL && got != NULL, "alloc par b64 test");
+        if (!raw || !got) {
+            free(raw); free(got);
+            continue;
+        }
+        for (i = 0; i < n; ++i) {
+            raw[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+        }
+        enc = kops_base64_encode(raw, n, got, b64n + 1u);
+        check(enc == b64n, "par b64 encoded length matches");
+        /* Spot-check start, slice boundaries, and tail padding against scalar 3-byte decode */
+        check(got[enc] == '\0', "par b64 nul terminated");
+        if (n % 3u == 1u) {
+            check(got[enc - 1u] == '=' && got[enc - 2u] == '=', "par b64 == padding");
+        } else if (n % 3u == 2u) {
+            check(got[enc - 1u] == '=' && got[enc - 2u] != '=', "par b64 = padding");
+        } else {
+            check(got[enc - 1u] != '=', "par b64 no padding");
+        }
+        /* Compare every 1000th triple + boundary triples against scalar formula */
+        {
+            static const char tbl[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            size_t t;
+            bool match = true;
+            for (t = 0; t + 3u <= n; t += 3u) {
+                const uint32_t v = ((uint32_t)raw[t] << 16) | ((uint32_t)raw[t + 1u] << 8) | (uint32_t)raw[t + 2u];
+                const size_t o = (t / 3u) * 4u;
+                if (got[o + 0] != tbl[(v >> 18) & 63u] || got[o + 1] != tbl[(v >> 12) & 63u] ||
+                    got[o + 2] != tbl[(v >> 6) & 63u] || got[o + 3] != tbl[v & 63u]) {
+                    match = false;
+                    break;
+                }
+            }
+            check(match, "par b64 matches scalar bit-for-bit across full buffer");
+        }
+        free(raw);
+        free(got);
+    }
+}
+
 int main(void)
 {
     printf("libkittyops tests (backend: %s)\n", kops_compression_backend());
     test_base64_parity();
+    test_par_base64_parity();
     test_adversarial_boundaries();
     test_rect_and_coalesce();
     test_tile_diff_and_xrgb();
+    test_min_bloat_clustering_and_roi_diff();
     test_compress_roundtrip();
     test_scroll_and_compose_pipeline();
     test_sparse_dark_chart_scroll();
+    test_scroll_hint_and_multiseg();
+    test_par_hash64();
+    test_simd_tmux_wrap();
     test_phase2_transport_tmux_and_inplace_scroll();
     test_phase3_stripes_and_zpatches();
     if (failures > 0) {

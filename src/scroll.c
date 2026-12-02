@@ -1,4 +1,109 @@
 #include "kops_internal.h"
+#include <stdatomic.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define KOPS_SCROLL_NEON64 1
+#endif
+
+static atomic_uint_fast64_t g_kops_last_scroll_hint = 0;
+static atomic_uint_fast64_t g_kops_prev_scroll_hint = 0;
+
+static bool kops_scroll_wide_hint_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCROLL_WIDE_HINT");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+static inline void kops_hint_push(int32_t *dx_arr, int32_t *dy_arr, int32_t *n, int32_t cap,
+                                  int32_t dx, int32_t dy)
+{
+    int32_t i;
+    if ((dx == 0 && dy == 0) || *n >= cap) {
+        return;
+    }
+    for (i = 0; i < *n; ++i) {
+        if (dx_arr[i] == dx && dy_arr[i] == dy) {
+            return;
+        }
+    }
+    dx_arr[*n] = dx;
+    dy_arr[*n] = dy;
+    (*n)++;
+}
+
+static inline void kops_hint_record(int32_t dx, int32_t dy)
+{
+    const uint64_t packed = ((uint64_t)(uint32_t)dy << 32) | (uint64_t)(uint32_t)dx;
+    const uint64_t cur = atomic_load_explicit(&g_kops_last_scroll_hint, memory_order_relaxed);
+    if (cur != packed) {
+        if (cur != 0u) {
+            atomic_store_explicit(&g_kops_prev_scroll_hint, cur, memory_order_relaxed);
+        }
+        atomic_store_explicit(&g_kops_last_scroll_hint, packed, memory_order_relaxed);
+    }
+}
+
+static bool kops_shift_diff_force_scalar(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCALAR_SHIFT_DIFF");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static inline bool kops_memeq_fast(const uint8_t *a, const uint8_t *b, size_t bytes, bool force_scalar)
+{
+#ifdef KOPS_SCROLL_NEON64
+    if (!force_scalar) {
+        size_t i = 0;
+        if (bytes >= 64u) {
+            uint8x16_t acc0 = vdupq_n_u8(0);
+            uint8x16_t acc1 = vdupq_n_u8(0);
+            for (; i + 64u <= bytes; i += 64u) {
+                const uint8x16_t x0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+                const uint8x16_t x1 = veorq_u8(vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u));
+                const uint8x16_t x2 = veorq_u8(vld1q_u8(a + i + 32u), vld1q_u8(b + i + 32u));
+                const uint8x16_t x3 = veorq_u8(vld1q_u8(a + i + 48u), vld1q_u8(b + i + 48u));
+                acc0 = vorrq_u8(acc0, vorrq_u8(x0, x1));
+                acc1 = vorrq_u8(acc1, vorrq_u8(x2, x3));
+                if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(acc0, acc1))) != 0u) {
+                    return false;
+                }
+            }
+        }
+        if (i + 32u <= bytes) {
+            const uint8x16_t x0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+            const uint8x16_t x1 = veorq_u8(vld1q_u8(a + i + 16u), vld1q_u8(b + i + 16u));
+            if (vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(x0, x1))) != 0u) {
+                return false;
+            }
+            i += 32u;
+        }
+        if (i + 16u <= bytes) {
+            const uint8x16_t x0 = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+            if (vmaxvq_u32(vreinterpretq_u32_u8(x0)) != 0u) {
+                return false;
+            }
+            i += 16u;
+        }
+        for (; i < bytes; ++i) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+#else
+    (void)force_scalar;
+#endif
+    return memcmp(a, b, bytes) == 0;
+}
 
 static bool kops_scroll_disable_fast(void)
 {
@@ -242,7 +347,7 @@ static float kops_verify_shift(const uint8_t *prev, const uint8_t *curr,
         if (py < 0 || py >= fb_h || cy < 0 || cy >= fb_h) {
             continue;
         }
-        for (x = ox0; x < ox1; x += xstep) {
+        for (x = ox0 + (s & (xstep - 1)); x < ox1; x += xstep) {
             const int32_t px = x - dx;
             const uint8_t *cp = crow + (size_t)x * (size_t)bpp;
             const uint8_t *pp = prow + (size_t)px * (size_t)bpp;
@@ -268,6 +373,265 @@ static inline bool kops_shift_accept(float conf, float zero_conf)
     }
     /* Sparse dark/light scene (charts, terminals, TUIs): shifting cuts mismatches by >= 55% */
     return (zero_mis >= 0.01f) && (cand_mis <= zero_mis * 0.45f);
+}
+
+static bool kops_scroll_multiseg_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCROLL_MULTISEG");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+static bool kops_detect_scroll_vertical_band(const uint8_t *prev, const uint8_t *curr,
+                                             int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                             int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1,
+                                             int32_t bx0, int32_t bx1, int32_t iy0, int32_t iy1,
+                                             float zero_conf, int32_t *best_dy, float *best_conf)
+{
+    uint64_t prev_h[2048];
+    uint8_t prev_ok[2048];
+    const int32_t max_y = (fb_h <= 2048) ? fb_h : 2048;
+    const int32_t max_dy = (ry1 - ry0) / 2;
+    int32_t votes_dy[32];
+    int32_t votes_cnt[32];
+    int32_t n_votes = 0;
+    int32_t y, s;
+
+    if (bx1 - bx0 < 32 || iy1 - iy0 < 16 || max_dy < 1) {
+        return false;
+    }
+    for (y = ry0; y < ry1 && y < max_y; ++y) {
+        prev_ok[y] = kops_row_fingerprint(prev, fb_w, bpp, bx0, bx1, y, &prev_h[y]) ? 1u : 0u;
+    }
+    {
+        uint64_t curr_h[2048];
+        uint8_t curr_ok[2048];
+        int32_t edge_rows[48];
+        int32_t n_edges = 0;
+        const int32_t stride_y = ((iy1 - iy0) >= 96) ? ((iy1 - iy0) / 96) : 1;
+
+        for (y = iy0; y < iy1 && y < max_y; y += stride_y) {
+            curr_ok[y] = kops_row_fingerprint(curr, fb_w, bpp, bx0, bx1, y, &curr_h[y]) ? 1u : 0u;
+            if (curr_ok[y] && n_edges < 48) {
+                uint64_t above_h = 0;
+                const bool above_ok = (y > ry0) &&
+                                      kops_row_fingerprint(curr, fb_w, bpp, bx0, bx1, y - 1, &above_h);
+                if (!above_ok || above_h != curr_h[y]) {
+                    edge_rows[n_edges++] = y;
+                }
+            }
+        }
+        if (n_edges < 4) {
+            for (s = 0; s < 24 && n_edges < 48; ++s) {
+                const int32_t cy = iy0 + ((s * (iy1 - iy0)) / 24);
+                if (cy < max_y && kops_row_fingerprint(curr, fb_w, bpp, bx0, bx1, cy, &curr_h[cy])) {
+                    edge_rows[n_edges++] = cy;
+                }
+            }
+        }
+        for (s = 0; s < n_edges; ++s) {
+            const int32_t cy = edge_rows[s];
+            const uint64_t ch = curr_h[cy];
+            int32_t d;
+            for (d = 1; d <= max_dy; ++d) {
+                int32_t sign;
+                bool matched = false;
+                for (sign = 1; sign >= -1; sign -= 2) {
+                    const int32_t dy = d * sign;
+                    const int32_t py = cy - dy;
+                    if (py >= ry0 && py < ry1 && py < max_y && prev_ok[py] && prev_h[py] == ch &&
+                        (py == ry0 || !prev_ok[py - 1] || prev_h[py - 1] != ch)) {
+                        int32_t vi;
+                        for (vi = 0; vi < n_votes; ++vi) {
+                            if (votes_dy[vi] == dy) {
+                                votes_cnt[vi]++;
+                                break;
+                            }
+                        }
+                        if (vi == n_votes && n_votes < 32) {
+                            votes_dy[n_votes] = dy;
+                            votes_cnt[n_votes] = 1;
+                            n_votes++;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    break;
+                }
+            }
+        }
+    }
+    {
+        int32_t best_vi = -1, best_vc = 2;
+        int32_t vi;
+        for (vi = 0; vi < n_votes; ++vi) {
+            const int32_t abs_cur = votes_dy[vi] >= 0 ? votes_dy[vi] : -votes_dy[vi];
+            const int32_t abs_best = best_vi >= 0 ? (votes_dy[best_vi] >= 0 ? votes_dy[best_vi] : -votes_dy[best_vi]) : 0x7FFFFFFF;
+            if (votes_cnt[vi] > best_vc ||
+                (votes_cnt[vi] == best_vc && best_vi >= 0 && abs_cur < abs_best)) {
+                best_vc = votes_cnt[vi];
+                best_vi = vi;
+            }
+        }
+        if (best_vi >= 0) {
+            const int32_t dy = votes_dy[best_vi];
+            const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, 0, dy);
+            if (c > zero_conf && c > *best_conf) {
+                *best_conf = c;
+                *best_dy = dy;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool kops_detect_scroll_horizontal_band(const uint8_t *prev, const uint8_t *curr,
+                                               int32_t fb_w, int32_t fb_h, int32_t bpp,
+                                               int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1,
+                                               int32_t ix0, int32_t ix1, int32_t by0, int32_t by1,
+                                               float zero_conf, int32_t *best_dx, float *best_conf)
+{
+    uint64_t prev_h[4096];
+    uint8_t prev_ok[4096];
+    const int32_t max_x = (fb_w <= 4096) ? fb_w : 4096;
+    const int32_t max_dx = (rx1 - rx0) / 3;
+    const int32_t x_end = (rx1 < max_x) ? rx1 : max_x;
+    int32_t votes_dx[32];
+    int32_t votes_cnt[32];
+    int32_t n_votes = 0;
+    int32_t x, s;
+
+    if (by1 - by0 < 32 || ix1 - ix0 < 16 || max_dx < 1) {
+        return false;
+    }
+    if (!kops_scroll_force_colmajor()) {
+        kops_col_fingerprints_rowmajor(prev, fb_w, bpp, rx0, x_end, by0, by1, prev_h, prev_ok);
+    } else {
+        for (x = rx0; x < x_end; ++x) {
+            prev_ok[x] = kops_col_fingerprint(prev, fb_w, bpp, by0, by1, x, &prev_h[x]) ? 1u : 0u;
+        }
+    }
+    {
+        uint64_t curr_h[4096];
+        int32_t edge_cols[48];
+        int32_t n_edges = 0;
+        const int32_t stride_x = ((ix1 - ix0) >= 96) ? ((ix1 - ix0) / 96) : 1;
+
+        if (!kops_scroll_disable_fast()) {
+            int32_t sample_xs[256];
+            uint64_t sample_h[256];
+            uint8_t sample_ok[256];
+            int32_t n_sx = 0;
+            for (x = ix0; x < ix1 && x < max_x && n_sx + 2 <= 256; x += stride_x) {
+                sample_xs[n_sx++] = x;
+                if (x > rx0) {
+                    sample_xs[n_sx++] = x - 1;
+                }
+            }
+            kops_col_fingerprints_subset_rowmajor(curr, fb_w, bpp, sample_xs, n_sx,
+                                                  by0, by1, sample_h, sample_ok);
+            {
+                int32_t si = 0;
+                for (x = ix0; x < ix1 && x < max_x && si < n_sx; x += stride_x) {
+                    const uint64_t ch_x = sample_h[si];
+                    const uint8_t ok_x = sample_ok[si];
+                    bool left_ok = false;
+                    uint64_t left_h = 0;
+                    si++;
+                    if (x > rx0 && si < n_sx) {
+                        left_h = sample_h[si];
+                        left_ok = sample_ok[si] != 0u;
+                        si++;
+                    }
+                    curr_h[x] = ch_x;
+                    if (ok_x && n_edges < 48 && (!left_ok || left_h != ch_x)) {
+                        edge_cols[n_edges++] = x;
+                    }
+                }
+            }
+        } else {
+            for (x = ix0; x < ix1 && x < max_x; x += stride_x) {
+                if (kops_col_fingerprint(curr, fb_w, bpp, by0, by1, x, &curr_h[x]) && n_edges < 48) {
+                    uint64_t left_h = 0;
+                    const bool left_ok = (x > rx0) &&
+                                         kops_col_fingerprint(curr, fb_w, bpp, by0, by1, x - 1, &left_h);
+                    if (!left_ok || left_h != curr_h[x]) {
+                        edge_cols[n_edges++] = x;
+                    }
+                }
+            }
+        }
+        if (n_edges < 4) {
+            for (s = 0; s < 24 && n_edges < 48; ++s) {
+                const int32_t cx = ix0 + ((s * (ix1 - ix0)) / 24);
+                if (cx < max_x && kops_col_fingerprint(curr, fb_w, bpp, by0, by1, cx, &curr_h[cx])) {
+                    edge_cols[n_edges++] = cx;
+                }
+            }
+        }
+        for (s = 0; s < n_edges; ++s) {
+            const int32_t cx = edge_cols[s];
+            const uint64_t ch = curr_h[cx];
+            int32_t d;
+            for (d = 1; d <= max_dx; ++d) {
+                int32_t sign;
+                bool matched = false;
+                for (sign = 1; sign >= -1; sign -= 2) {
+                    const int32_t dx = d * sign;
+                    const int32_t px = cx - dx;
+                    if (px >= rx0 && px < rx1 && px < max_x && prev_ok[px] && prev_h[px] == ch &&
+                        (px == rx0 || !prev_ok[px - 1] || prev_h[px - 1] != ch)) {
+                        int32_t vi;
+                        for (vi = 0; vi < n_votes; ++vi) {
+                            if (votes_dx[vi] == dx) {
+                                votes_cnt[vi]++;
+                                break;
+                            }
+                        }
+                        if (vi == n_votes && n_votes < 32) {
+                            votes_dx[n_votes] = dx;
+                            votes_cnt[n_votes] = 1;
+                            n_votes++;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    break;
+                }
+            }
+        }
+    }
+    {
+        int32_t best_vi = -1, best_vc = 2;
+        int32_t vi;
+        for (vi = 0; vi < n_votes; ++vi) {
+            const int32_t abs_cur = votes_dx[vi] >= 0 ? votes_dx[vi] : -votes_dx[vi];
+            const int32_t abs_best = best_vi >= 0 ? (votes_dx[best_vi] >= 0 ? votes_dx[best_vi] : -votes_dx[best_vi]) : 0x7FFFFFFF;
+            if (votes_cnt[vi] > best_vc ||
+                (votes_cnt[vi] == best_vc && best_vi >= 0 && abs_cur < abs_best)) {
+                best_vc = votes_cnt[vi];
+                best_vi = vi;
+            }
+        }
+        if (best_vi >= 0) {
+            const int32_t dx = votes_dx[best_vi];
+            const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, dx, 0);
+            if (c > zero_conf && c > *best_conf) {
+                *best_conf = c;
+                *best_dx = dx;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
@@ -314,246 +678,149 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
         return false;
     }
 
-    /* --- 1. Vertical scroll search (dy) --- */
+    /* --- 0. Temporal scroll-hint fast path (~13 us on steady scrolling) --- */
     {
-        uint64_t prev_h[2048];
-        uint8_t prev_ok[2048];
-        const int32_t max_y = (fb_h <= 2048) ? fb_h : 2048;
-        int32_t y;
-        int32_t votes_dy[32];
-        int32_t votes_cnt[32];
-        int32_t n_votes = 0;
-        int32_t s;
-        const int32_t max_dy = rh / 2;
+        const uint64_t hint = atomic_load_explicit(&g_kops_last_scroll_hint, memory_order_relaxed);
+        const int32_t hdx = (int32_t)(uint32_t)(hint & 0xFFFFFFFFu);
+        const int32_t hdy = (int32_t)(uint32_t)(hint >> 32);
+        if (hdx != 0 || hdy != 0) {
+            int32_t tries_dx[10];
+            int32_t tries_dy[10];
+            int32_t n_tries = 0;
+            int32_t ti;
+            int32_t best_hdx = 0, best_hdy = 0;
+            float best_hc = 0.0f;
+            const bool wide_hint = kops_scroll_wide_hint_enabled();
 
-        for (y = ry0; y < ry1 && y < max_y; ++y) {
-            prev_ok[y] = kops_row_fingerprint(prev, fb_w, bpp, ix0, ix1, y, &prev_h[y]) ? 1u : 0u;
-        }
-        /* Prefer transition/edge rows (hash != previous row's hash) so tall
-         * vertically-constant tile bands never falsely vote for dy = +-1. */
-        {
-            uint64_t curr_h[2048];
-            uint8_t curr_ok[2048];
-            int32_t edge_rows[48];
-            int32_t n_edges = 0;
-            const int32_t stride_y = ((iy1 - iy0) >= 96) ? ((iy1 - iy0) / 96) : 1;
-
-            for (y = iy0; y < iy1 && y < max_y; y += stride_y) {
-                curr_ok[y] = kops_row_fingerprint(curr, fb_w, bpp, ix0, ix1, y, &curr_h[y]) ? 1u : 0u;
-                if (curr_ok[y] && n_edges < 48) {
-                    uint64_t above_h = 0;
-                    const bool above_ok = (y > ry0) &&
-                                          kops_row_fingerprint(curr, fb_w, bpp, ix0, ix1, y - 1, &above_h);
-                    if (!above_ok || above_h != curr_h[y]) {
-                        edge_rows[n_edges++] = y;
-                    }
+            kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx, hdy);
+            if (wide_hint) {
+                const uint64_t prev_hint = atomic_load_explicit(&g_kops_prev_scroll_hint, memory_order_relaxed);
+                const int32_t pdx = (int32_t)(uint32_t)(prev_hint & 0xFFFFFFFFu);
+                const int32_t pdy = (int32_t)(uint32_t)(prev_hint >> 32);
+                kops_hint_push(tries_dx, tries_dy, &n_tries, 10, pdx, pdy);
+            }
+            if (hdx != 0 && hdy == 0) {
+                kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx - 1, 0);
+                kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx + 1, 0);
+                if (wide_hint) {
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx * 2, 0);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx / 2, 0);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx - 2, 0);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx + 2, 0);
+                }
+            } else if (hdy != 0 && hdx == 0) {
+                kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy - 1);
+                kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy + 1);
+                if (wide_hint) {
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy * 2);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy / 2);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy - 2);
+                    kops_hint_push(tries_dx, tries_dy, &n_tries, 10, 0, hdy + 2);
                 }
             }
-            /* Fallback to evenly spaced rows if few edge transitions exist */
-            if (n_edges < 4) {
-                for (s = 0; s < 24 && n_edges < 48; ++s) {
-                    const int32_t cy = iy0 + ((s * (iy1 - iy0)) / 24);
-                    if (cy < max_y && kops_row_fingerprint(curr, fb_w, bpp, ix0, ix1, cy, &curr_h[cy])) {
-                        edge_rows[n_edges++] = cy;
-                    }
+            for (ti = 0; ti < n_tries; ++ti) {
+                const int32_t tdx = tries_dx[ti];
+                const int32_t tdy = tries_dy[ti];
+                if ((tdx == 0 && tdy == 0) ||
+                    (tdx != 0 && (tdx <= -rw / 2 || tdx >= rw / 2)) ||
+                    (tdy != 0 && (tdy <= -rh / 2 || tdy >= rh / 2))) {
+                    continue;
                 }
-            }
-            for (s = 0; s < n_edges; ++s) {
-                const int32_t cy = edge_rows[s];
-                const uint64_t ch = curr_h[cy];
-                int32_t d;
-                /* Search outward from |dy|=1 matching edge rows to edge rows first. */
-                for (d = 1; d <= max_dy; ++d) {
-                    int32_t sign;
-                    bool matched = false;
-                    for (sign = 1; sign >= -1; sign -= 2) {
-                        const int32_t dy = d * sign;
-                        const int32_t py = cy - dy;
-                        if (py >= ry0 && py < ry1 && py < max_y && prev_ok[py] && prev_h[py] == ch &&
-                            (py == ry0 || !prev_ok[py - 1] || prev_h[py - 1] != ch)) {
-                            int32_t vi;
-                            for (vi = 0; vi < n_votes; ++vi) {
-                                if (votes_dy[vi] == dy) {
-                                    votes_cnt[vi]++;
-                                    break;
-                                }
-                            }
-                            if (vi == n_votes && n_votes < 32) {
-                                votes_dy[n_votes] = dy;
-                                votes_cnt[n_votes] = 1;
-                                n_votes++;
-                            }
-                            matched = true;
-                            break;
-                        }
+                {
+                    const float hc = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, tdx, tdy);
+                    if (hc > best_hc) {
+                        best_hc = hc;
+                        best_hdx = tdx;
+                        best_hdy = tdy;
                     }
-                    if (matched) {
+                    if (hc >= 0.985f) {
                         break;
                     }
                 }
             }
-        }
-        {
-            int32_t best_vi = -1, best_vc = 2;
-            int32_t vi;
-            for (vi = 0; vi < n_votes; ++vi) {
-                const int32_t abs_cur = votes_dy[vi] >= 0 ? votes_dy[vi] : -votes_dy[vi];
-                const int32_t abs_best = best_vi >= 0 ? (votes_dy[best_vi] >= 0 ? votes_dy[best_vi] : -votes_dy[best_vi]) : 0x7FFFFFFF;
-                if (votes_cnt[vi] > best_vc ||
-                    (votes_cnt[vi] == best_vc && best_vi >= 0 && abs_cur < abs_best)) {
-                    best_vc = votes_cnt[vi];
-                    best_vi = vi;
-                }
+            if ((best_hdx != 0 || best_hdy != 0) && kops_shift_accept(best_hc, zero_conf) &&
+                (best_hc >= 0.90f || (best_hc >= 0.80f && (1.0f - best_hc) <= (1.0f - zero_conf) * 0.25f))) {
+                kops_hint_record(best_hdx, best_hdy);
+                if (out_dx) { *out_dx = best_hdx; }
+                if (out_dy) { *out_dy = best_hdy; }
+                if (out_confidence) { *out_confidence = best_hc; }
+                return true;
             }
-            if (best_vi >= 0) {
-                const int32_t dy = votes_dy[best_vi];
-                const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, 0, dy);
-                if (c > zero_conf && c > best_conf) {
-                    best_conf = c;
-                    cand_dx = 0;
-                    cand_dy = dy;
-                }
+            if (best_hc > zero_conf && best_hc > best_conf) {
+                best_conf = best_hc;
+                cand_dx = best_hdx;
+                cand_dy = best_hdy;
             }
         }
     }
 
-    /* --- 2. Horizontal scroll search (dx) unless vertical was already a decisive hit --- */
+    /* --- 1. Vertical scroll search (full inner band) --- */
+    {
+        int32_t dy = 0;
+        if (kops_detect_scroll_vertical_band(prev, curr, fb_w, fb_h, bpp,
+                                             rx0, ry0, rx1, ry1, ix0, ix1, iy0, iy1,
+                                             zero_conf, &dy, &best_conf)) {
+            cand_dx = 0;
+            cand_dy = dy;
+        }
+    }
+
+    /* --- 2. Horizontal scroll search (full inner band) unless vertical was decisive --- */
     if (!(cand_dy != 0 && kops_shift_accept(best_conf, zero_conf) &&
           (1.0f - best_conf) <= (1.0f - zero_conf) * 0.25f)) {
-        uint64_t prev_h[4096];
-        uint8_t prev_ok[4096];
-        const int32_t max_x = (fb_w <= 4096) ? fb_w : 4096;
-        int32_t x, s;
-        int32_t votes_dx[32];
-        int32_t votes_cnt[32];
-        int32_t n_votes = 0;
-        const int32_t max_dx = rw / 3;
-
-        const int32_t x_end = (rx1 < max_x) ? rx1 : max_x;
-        if (!kops_scroll_force_colmajor()) {
-            kops_col_fingerprints_rowmajor(prev, fb_w, bpp, rx0, x_end, iy0, iy1, prev_h, prev_ok);
-        } else {
-            for (x = rx0; x < x_end; ++x) {
-                prev_ok[x] = kops_col_fingerprint(prev, fb_w, bpp, iy0, iy1, x, &prev_h[x]) ? 1u : 0u;
-            }
+        int32_t dx = 0;
+        if (kops_detect_scroll_horizontal_band(prev, curr, fb_w, fb_h, bpp,
+                                               rx0, ry0, rx1, ry1, ix0, ix1, iy0, iy1,
+                                               zero_conf, &dx, &best_conf)) {
+            cand_dx = dx;
+            cand_dy = 0;
         }
-        {
-            uint64_t curr_h[4096];
-            int32_t edge_cols[48];
-            int32_t n_edges = 0;
-            const int32_t stride_x = ((ix1 - ix0) >= 96) ? ((ix1 - ix0) / 96) : 1;
+    }
 
-            if (!kops_scroll_disable_fast()) {
-                int32_t sample_xs[256];
-                uint64_t sample_h[256];
-                uint8_t sample_ok[256];
-                int32_t n_sx = 0;
-                for (x = ix0; x < ix1 && x < max_x && n_sx + 2 <= 256; x += stride_x) {
-                    sample_xs[n_sx++] = x;
-                    if (x > rx0) {
-                        sample_xs[n_sx++] = x - 1;
-                    }
-                }
-                kops_col_fingerprints_subset_rowmajor(curr, fb_w, bpp, sample_xs, n_sx,
-                                                      iy0, iy1, sample_h, sample_ok);
-                {
-                    int32_t si = 0;
-                    for (x = ix0; x < ix1 && x < max_x && si < n_sx; x += stride_x) {
-                        const uint64_t ch_x = sample_h[si];
-                        const uint8_t ok_x = sample_ok[si];
-                        bool left_ok = false;
-                        uint64_t left_h = 0;
-                        si++;
-                        if (x > rx0 && si < n_sx) {
-                            left_h = sample_h[si];
-                            left_ok = sample_ok[si] != 0u;
-                            si++;
-                        }
-                        curr_h[x] = ch_x;
-                        if (ok_x && n_edges < 48 && (!left_ok || left_h != ch_x)) {
-                            edge_cols[n_edges++] = x;
-                        }
-                    }
-                }
-            } else {
-                for (x = ix0; x < ix1 && x < max_x; x += stride_x) {
-                    if (kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x, &curr_h[x]) && n_edges < 48) {
-                        uint64_t left_h = 0;
-                        const bool left_ok = (x > rx0) &&
-                                             kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, x - 1, &left_h);
-                        if (!left_ok || left_h != curr_h[x]) {
-                            edge_cols[n_edges++] = x;
-                        }
-                    }
-                }
-            }
-            if (n_edges < 4) {
-                for (s = 0; s < 24 && n_edges < 48; ++s) {
-                    const int32_t cx = ix0 + ((s * (ix1 - ix0)) / 24);
-                    if (cx < max_x && kops_col_fingerprint(curr, fb_w, bpp, iy0, iy1, cx, &curr_h[cx])) {
-                        edge_cols[n_edges++] = cx;
-                    }
-                }
-            }
-            for (s = 0; s < n_edges; ++s) {
-                const int32_t cx = edge_cols[s];
-                const uint64_t ch = curr_h[cx];
-                int32_t d;
-                for (d = 1; d <= max_dx; ++d) {
-                    int32_t sign;
-                    bool matched = false;
-                    for (sign = 1; sign >= -1; sign -= 2) {
-                        const int32_t dx = d * sign;
-                        const int32_t px = cx - dx;
-                        if (px >= rx0 && px < rx1 && px < max_x && prev_ok[px] && prev_h[px] == ch &&
-                            (px == rx0 || !prev_ok[px - 1] || prev_h[px - 1] != ch)) {
-                            int32_t vi;
-                            for (vi = 0; vi < n_votes; ++vi) {
-                                if (votes_dx[vi] == dx) {
-                                    votes_cnt[vi]++;
-                                    break;
-                                }
-                            }
-                            if (vi == n_votes && n_votes < 32) {
-                                votes_dx[n_votes] = dx;
-                                votes_cnt[n_votes] = 1;
-                                n_votes++;
-                            }
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (matched) {
-                        break;
-                    }
+    /* --- 3. Multi-segment fallback when an animated sprite/HUD/clock spans the center --- */
+    if (!((cand_dx != 0 || cand_dy != 0) && kops_shift_accept(best_conf, zero_conf)) &&
+        kops_scroll_multiseg_enabled()) {
+        const int32_t mid_x = rx0 + rw / 2;
+        const int32_t mid_y = ry0 + rh / 2;
+        const int32_t pad_x = rw / 16;
+        const int32_t pad_y = rh / 16;
+        int32_t seg;
+        /* Vertical: probe left half and right half independently */
+        const int32_t vx0[2] = { rx0 + pad_x, mid_x };
+        const int32_t vx1[2] = { mid_x, rx1 - pad_x };
+        for (seg = 0; seg < 2; ++seg) {
+            int32_t dy = 0;
+            if (kops_detect_scroll_vertical_band(prev, curr, fb_w, fb_h, bpp,
+                                                 rx0, ry0, rx1, ry1, vx0[seg], vx1[seg], iy0, iy1,
+                                                 zero_conf, &dy, &best_conf)) {
+                cand_dx = 0;
+                cand_dy = dy;
+                if (kops_shift_accept(best_conf, zero_conf)) {
+                    break;
                 }
             }
         }
-        {
-            int32_t best_vi = -1, best_vc = 2;
-            int32_t vi;
-            for (vi = 0; vi < n_votes; ++vi) {
-                const int32_t abs_cur = votes_dx[vi] >= 0 ? votes_dx[vi] : -votes_dx[vi];
-                const int32_t abs_best = best_vi >= 0 ? (votes_dx[best_vi] >= 0 ? votes_dx[best_vi] : -votes_dx[best_vi]) : 0x7FFFFFFF;
-                if (votes_cnt[vi] > best_vc ||
-                    (votes_cnt[vi] == best_vc && best_vi >= 0 && abs_cur < abs_best)) {
-                    best_vc = votes_cnt[vi];
-                    best_vi = vi;
-                }
-            }
-            if (best_vi >= 0) {
-                const int32_t dx = votes_dx[best_vi];
-                const float c = kops_verify_shift(prev, curr, fb_w, fb_h, bpp, rx0, ry0, rx1, ry1, dx, 0);
-                if (c > zero_conf && c > best_conf) {
-                    best_conf = c;
+        /* Horizontal: probe top half and bottom half independently */
+        if (!((cand_dx != 0 || cand_dy != 0) && kops_shift_accept(best_conf, zero_conf))) {
+            const int32_t hy0[2] = { ry0 + pad_y, mid_y };
+            const int32_t hy1[2] = { mid_y, ry1 - pad_y };
+            for (seg = 0; seg < 2; ++seg) {
+                int32_t dx = 0;
+                if (kops_detect_scroll_horizontal_band(prev, curr, fb_w, fb_h, bpp,
+                                                       rx0, ry0, rx1, ry1, ix0, ix1, hy0[seg], hy1[seg],
+                                                       zero_conf, &dx, &best_conf)) {
                     cand_dx = dx;
                     cand_dy = 0;
+                    if (kops_shift_accept(best_conf, zero_conf)) {
+                        break;
+                    }
                 }
             }
         }
     }
 
     if ((cand_dx != 0 || cand_dy != 0) && kops_shift_accept(best_conf, zero_conf)) {
+        kops_hint_record(cand_dx, cand_dy);
         if (out_dx) { *out_dx = cand_dx; }
         if (out_dy) { *out_dy = cand_dy; }
         if (out_confidence) { *out_confidence = best_conf; }
@@ -564,8 +831,8 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
 
 /*
  * Shifted tile diff: compares curr(x, y) against prev(x - dx, y - dy) inside
- * the shifted overlap region (parallelized across 6 bands at >= 720p), and
- * automatically marks the newly exposed edge strip(s) dirty as well.
+ * the shifted overlap region (row-major streaming + full-row memcmp fast-skip),
+ * and automatically marks the newly exposed edge strip(s) dirty as well.
  */
 static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
                                       int32_t fb_w, int32_t fb_h, int32_t bpp,
@@ -576,14 +843,153 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
                                       uint32_t *tile_spans)
 {
     const size_t stride = (size_t)fb_w * (size_t)bpp;
-    int32_t tx_idx;
+    uint8_t t_sy0[512], t_sy1[512], t_sx0[512], t_sx1[512];
+    int32_t tx_idx, ry;
     int32_t dirty_count = 0;
     (void)fb_h;
+
+    if (tiles_x <= 512) {
+        for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
+            const int32_t tx = tx_idx * tile;
+            const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
+            t_sy0[tx_idx] = (uint8_t)th;
+            t_sy1[tx_idx] = 0u;
+            t_sx0[tx_idx] = (uint8_t)tw;
+            t_sx1[tx_idx] = 0u;
+        }
+
+        const bool force_sc = kops_shift_diff_force_scalar();
+        for (ry = 0; ry < th; ++ry) {
+            const int32_t cy = ty + ry;
+            const uint8_t *crow = curr + (size_t)cy * stride;
+            const bool row_in_roi = (cy >= ry0 && cy < ry1);
+
+            /* Whole-row fast skip when row lies outside scroll_roi and matches prev. */
+            if (!row_in_roi) {
+                const uint8_t *prow = prev + (size_t)cy * stride;
+                if (kops_memeq_fast(crow, prow, stride, force_sc)) {
+                    continue;
+                }
+            }
+
+            const int32_t py = cy - dy;
+            const bool py_in_roi = row_in_roi && (py >= ry0 && py < ry1);
+
+            for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
+                const int32_t tx = tx_idx * tile;
+                const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
+                int32_t sx0 = (int32_t)t_sx0[tx_idx];
+                int32_t sx1 = (int32_t)t_sx1[tx_idx];
+                bool row_dirty = false;
+
+                if (!row_in_roi || tx + tw <= rx0 || tx >= rx1) {
+                    const uint8_t *prow = prev + (size_t)cy * stride;
+                    const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
+                    const uint8_t *pp = prow + (size_t)tx * (size_t)bpp;
+                    int32_t lx;
+                    if (kops_memeq_fast(cp, pp, (size_t)tw * (size_t)bpp, force_sc)) {
+                        continue;
+                    }
+                    for (lx = 0; lx < tw; ++lx) {
+                        const uint8_t *cpx = cp + (size_t)lx * (size_t)bpp;
+                        const uint8_t *ppx = pp + (size_t)lx * (size_t)bpp;
+                        if (cpx[0] != ppx[0] || cpx[1] != ppx[1] || cpx[2] != ppx[2] ||
+                            (bpp == 4 && cpx[3] != ppx[3])) {
+                            row_dirty = true;
+                            if (lx < sx0) { sx0 = lx; }
+                            if (lx + 1 > sx1) { sx1 = lx + 1; }
+                        }
+                    }
+                } else if (tx >= rx0 && tx + tw <= rx1) {
+                    if (!py_in_roi) {
+                        row_dirty = true;
+                        sx0 = 0;
+                        sx1 = tw;
+                    } else {
+                        const uint8_t *prow = prev + (size_t)py * stride;
+                        const int32_t px0 = tx - dx;
+                        const int32_t px1 = px0 + tw;
+                        int32_t lx;
+                        if (px0 >= rx0 && px1 <= rx1) {
+                            const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
+                            const uint8_t *pp = prow + (size_t)px0 * (size_t)bpp;
+                            if (kops_memeq_fast(cp, pp, (size_t)tw * (size_t)bpp, force_sc)) {
+                                continue;
+                            }
+                        }
+                        for (lx = 0; lx < tw; ++lx) {
+                            const int32_t cx = tx + lx;
+                            const int32_t px = cx - dx;
+                            bool diff = (px < rx0 || px >= rx1);
+                            if (!diff) {
+                                const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                                const uint8_t *pp = prow + (size_t)px * (size_t)bpp;
+                                diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                                        (bpp == 4 && cp[3] != pp[3]));
+                            }
+                            if (diff) {
+                                row_dirty = true;
+                                if (lx < sx0) { sx0 = lx; }
+                                if (lx + 1 > sx1) { sx1 = lx + 1; }
+                            }
+                        }
+                    }
+                } else {
+                    const uint8_t *prow_same = prev + (size_t)cy * stride;
+                    const uint8_t *prow_shift = py_in_roi ? (prev + (size_t)py * stride) : NULL;
+                    int32_t lx;
+                    for (lx = 0; lx < tw; ++lx) {
+                        const int32_t cx = tx + lx;
+                        bool diff;
+                        if (cx >= rx0 && cx < rx1) {
+                            const int32_t px = cx - dx;
+                            diff = (!prow_shift || px < rx0 || px >= rx1);
+                            if (!diff) {
+                                const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                                const uint8_t *pp = prow_shift + (size_t)px * (size_t)bpp;
+                                diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                                        (bpp == 4 && cp[3] != pp[3]));
+                            }
+                        } else {
+                            const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                            const uint8_t *pp = prow_same + (size_t)cx * (size_t)bpp;
+                            diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                                    (bpp == 4 && cp[3] != pp[3]));
+                        }
+                        if (diff) {
+                            row_dirty = true;
+                            if (lx < sx0) { sx0 = lx; }
+                            if (lx + 1 > sx1) { sx1 = lx + 1; }
+                        }
+                    }
+                }
+
+                if (row_dirty) {
+                    if ((uint8_t)ry < t_sy0[tx_idx]) { t_sy0[tx_idx] = (uint8_t)ry; }
+                    t_sy1[tx_idx] = (uint8_t)(ry + 1);
+                    t_sx0[tx_idx] = (uint8_t)sx0;
+                    t_sx1[tx_idx] = (uint8_t)sx1;
+                }
+            }
+        }
+
+        for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
+            if (t_sy0[tx_idx] < t_sy1[tx_idx] && t_sx0[tx_idx] < t_sx1[tx_idx]) {
+                tile_spans[tx_idx] = ((uint32_t)t_sy0[tx_idx] << 24) |
+                                     ((uint32_t)t_sy1[tx_idx] << 16) |
+                                     ((uint32_t)t_sx0[tx_idx] << 8) |
+                                     (uint32_t)t_sx1[tx_idx];
+                dirty_count++;
+            } else {
+                tile_spans[tx_idx] = 0u;
+            }
+        }
+        return dirty_count;
+    }
 
     for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
         const int32_t tx = tx_idx * tile;
         const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
-        int32_t ry;
         int32_t sy0 = th, sy1 = 0, sx0 = tw, sx1 = 0;
         bool tile_dirty = false;
 
@@ -591,107 +997,34 @@ static int32_t kops_diff_shifted_band(const uint8_t *prev, const uint8_t *curr,
             const int32_t cy = ty + ry;
             const uint8_t *crow = curr + (size_t)cy * stride;
             const bool row_in_roi = (cy >= ry0 && cy < ry1);
-
-            if (!row_in_roi || tx + tw <= rx0 || tx >= rx1) {
-                /* Entire tile row lies outside scroll_roi: compare unshifted against prev. */
-                const uint8_t *prow = prev + (size_t)cy * stride;
-                const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
-                const uint8_t *pp = prow + (size_t)tx * (size_t)bpp;
-                int32_t lx;
-                if (memcmp(cp, pp, (size_t)tw * (size_t)bpp) == 0) {
-                    continue;
-                }
-                for (lx = 0; lx < tw; ++lx) {
-                    const uint8_t *cpx = cp + (size_t)lx * (size_t)bpp;
-                    const uint8_t *ppx = pp + (size_t)lx * (size_t)bpp;
-                    if (cpx[0] != ppx[0] || cpx[1] != ppx[1] || cpx[2] != ppx[2] ||
-                        (bpp == 4 && cpx[3] != ppx[3])) {
-                        tile_dirty = true;
-                        if (ry < sy0) { sy0 = ry; }
-                        sy1 = ry + 1;
-                        if (lx < sx0) { sx0 = lx; }
-                        if (lx + 1 > sx1) { sx1 = lx + 1; }
-                    }
-                }
-                continue;
-            }
-
-            if (tx >= rx0 && tx + tw <= rx1) {
-                /* Entire tile row lies inside scroll_roi: compare shifted against prev. */
-                const int32_t py = cy - dy;
-                if (py < ry0 || py >= ry1) {
-                    tile_dirty = true;
-                    if (ry < sy0) { sy0 = ry; }
-                    sy1 = ry + 1;
-                    sx0 = 0;
-                    sx1 = tw;
-                    continue;
-                }
-                {
-                    const uint8_t *prow = prev + (size_t)py * stride;
-                    const int32_t px0 = tx - dx;
-                    const int32_t px1 = px0 + tw;
-                    int32_t lx;
-                    if (px0 >= rx0 && px1 <= rx1) {
-                        const uint8_t *cp = crow + (size_t)tx * (size_t)bpp;
-                        const uint8_t *pp = prow + (size_t)px0 * (size_t)bpp;
-                        if (memcmp(cp, pp, (size_t)tw * (size_t)bpp) == 0) {
-                            continue;
-                        }
-                    }
-                    for (lx = 0; lx < tw; ++lx) {
-                        const int32_t cx = tx + lx;
-                        const int32_t px = cx - dx;
-                        bool diff = (px < rx0 || px >= rx1);
-                        if (!diff) {
-                            const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
-                            const uint8_t *pp = prow + (size_t)px * (size_t)bpp;
-                            diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
-                                    (bpp == 4 && cp[3] != pp[3]));
-                        }
-                        if (diff) {
-                            tile_dirty = true;
-                            if (ry < sy0) { sy0 = ry; }
-                            sy1 = ry + 1;
-                            if (lx < sx0) { sx0 = lx; }
-                            if (lx + 1 > sx1) { sx1 = lx + 1; }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            /* Tile row straddles left or right edge of scroll_roi: per-pixel dispatch. */
-            {
-                const int32_t py = cy - dy;
-                const uint8_t *prow_same = prev + (size_t)cy * stride;
-                const uint8_t *prow_shift = (py >= ry0 && py < ry1) ? (prev + (size_t)py * stride) : NULL;
-                int32_t lx;
-                for (lx = 0; lx < tw; ++lx) {
-                    const int32_t cx = tx + lx;
-                    bool diff;
-                    if (cx >= rx0 && cx < rx1) {
-                        const int32_t px = cx - dx;
-                        diff = (!prow_shift || px < rx0 || px >= rx1);
-                        if (!diff) {
-                            const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
-                            const uint8_t *pp = prow_shift + (size_t)px * (size_t)bpp;
-                            diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
-                                    (bpp == 4 && cp[3] != pp[3]));
-                        }
-                    } else {
+            const int32_t py = cy - dy;
+            const uint8_t *prow_same = prev + (size_t)cy * stride;
+            const uint8_t *prow_shift = (row_in_roi && py >= ry0 && py < ry1) ? (prev + (size_t)py * stride) : NULL;
+            int32_t lx;
+            for (lx = 0; lx < tw; ++lx) {
+                const int32_t cx = tx + lx;
+                bool diff;
+                if (row_in_roi && cx >= rx0 && cx < rx1) {
+                    const int32_t px = cx - dx;
+                    diff = (!prow_shift || px < rx0 || px >= rx1);
+                    if (!diff) {
                         const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
-                        const uint8_t *pp = prow_same + (size_t)cx * (size_t)bpp;
+                        const uint8_t *pp = prow_shift + (size_t)px * (size_t)bpp;
                         diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
                                 (bpp == 4 && cp[3] != pp[3]));
                     }
-                    if (diff) {
-                        tile_dirty = true;
-                        if (ry < sy0) { sy0 = ry; }
-                        sy1 = ry + 1;
-                        if (lx < sx0) { sx0 = lx; }
-                        if (lx + 1 > sx1) { sx1 = lx + 1; }
-                    }
+                } else {
+                    const uint8_t *cp = crow + (size_t)cx * (size_t)bpp;
+                    const uint8_t *pp = prow_same + (size_t)cx * (size_t)bpp;
+                    diff = (cp[0] != pp[0] || cp[1] != pp[1] || cp[2] != pp[2] ||
+                            (bpp == 4 && cp[3] != pp[3]));
+                }
+                if (diff) {
+                    tile_dirty = true;
+                    if (ry < sy0) { sy0 = ry; }
+                    sy1 = ry + 1;
+                    if (lx < sx0) { sx0 = lx; }
+                    if (lx + 1 > sx1) { sx1 = lx + 1; }
                 }
             }
         }
@@ -807,7 +1140,21 @@ kops_diff_outcome kops_diff_shifted_rects_roi(const uint8_t *prev, const uint8_t
         ctx.tile = tile;
         ctx.tiles_x = tiles_x;
         ctx.num_bands = num_bands;
-        ctx.n_workers = ((size_t)fb_w * (size_t)fb_h >= (size_t)1280 * 720 && num_bands >= 6) ? 6 : 4;
+        {
+            static int sw_override = -1;
+            if (sw_override < 0) {
+                const char *env = getenv("KOPS_SHIFT_WORKERS");
+                const int v = (env && env[0]) ? atoi(env) : 0;
+                sw_override = (v >= 1 && v <= 16) ? v : 0;
+            }
+            if (sw_override > 0) {
+                ctx.n_workers = (sw_override <= num_bands) ? sw_override : num_bands;
+            } else {
+                /* Cap at 6 P-core workers: memory-bandwidth-bound diff saturates DRAM
+                 * at 6 P-cores; spawning 10 workers wakes E-cores and hurts tail latency. */
+                ctx.n_workers = ((size_t)fb_w * (size_t)fb_h >= (size_t)1280 * 720 && num_bands >= 6) ? 6 : 4;
+            }
+        }
         ctx.all_spans = all_spans;
         ctx.band_counts = band_counts;
         kops_parallel_for((size_t)ctx.n_workers, kops_par_shift_worker, &ctx);

@@ -334,17 +334,78 @@ float kops_coverage_ratio(int32_t fb_w, int32_t fb_h, const kops_rect *r)
     return (float)cov;
 }
 
+static inline kops_rect kops_rect_union_pair(const kops_rect *a, const kops_rect *b)
+{
+    kops_rect u;
+    const int32_t x0 = kops_min32(a->x, b->x);
+    const int32_t y0 = kops_min32(a->y, b->y);
+    const int32_t x1 = kops_max32(a->x + a->w, b->x + b->w);
+    const int32_t y1 = kops_max32(a->y + a->h, b->y + b->h);
+    u.x = x0;
+    u.y = y0;
+    u.w = x1 - x0;
+    u.h = y1 - y0;
+    return u;
+}
+
+static inline int64_t kops_rect_merge_bloat(const kops_rect *a, const kops_rect *b)
+{
+    const kops_rect u = kops_rect_union_pair(a, b);
+    const int64_t au = (int64_t)u.w * (int64_t)u.h;
+    const int64_t aa = (int64_t)a->w * (int64_t)a->h;
+    const int64_t ab = (int64_t)b->w * (int64_t)b->h;
+    return au - aa - ab;
+}
+
+/* Reduce tmp[0..*n_io-1] to <= target by repeatedly merging the pair with
+ * minimum added dead pixels (area(union) - area(a) - area(b)). */
+static void kops_cluster_min_bloat(kops_rect *tmp, int32_t *n_io, int32_t target)
+{
+    int32_t n = *n_io;
+    if (target < 1) {
+        target = 1;
+    }
+    while (n > target) {
+        int32_t best_i = 0, best_j = 1;
+        int64_t best_bloat = INT64_MAX;
+        int32_t i;
+        for (i = 0; i < n; ++i) {
+            int32_t j;
+            for (j = i + 1; j < n; ++j) {
+                const int64_t bloat = kops_rect_merge_bloat(&tmp[i], &tmp[j]);
+                if (bloat < best_bloat) {
+                    best_bloat = bloat;
+                    best_i = i;
+                    best_j = j;
+                    if (bloat <= 0) {
+                        break;
+                    }
+                }
+            }
+            if (best_bloat <= 0) {
+                break;
+            }
+        }
+        tmp[best_i] = kops_rect_union_pair(&tmp[best_i], &tmp[best_j]);
+        tmp[best_j] = tmp[n - 1];
+        n--;
+    }
+    *n_io = n;
+}
+
 int32_t kops_coalesce_rects(int32_t fb_w, int32_t fb_h,
                             const kops_rect *in, int32_t n_in,
                             int32_t gap_px, size_t max_bloat_px,
                             kops_rect *out, int32_t max_out)
 {
-    kops_rect tmp[64];
-    kops_rect clipped_in[64];
+    enum { KOPS_COAL_CAP = 256 };
+    kops_rect tmp[KOPS_COAL_CAP];
+    kops_rect clipped_in[KOPS_COAL_CAP];
     int32_t n = 0;
     int32_t n_raw = 0;
     int32_t i;
     bool merged;
+    bool overflowed_raw = false;
     size_t raw_px = 0;
 
     if (!in || !out || max_out <= 0 || fb_w <= 0 || fb_h <= 0 || n_in <= 0) {
@@ -354,17 +415,39 @@ int32_t kops_coalesce_rects(int32_t fb_w, int32_t fb_h,
         gap_px = 0;
     }
 
-    for (i = 0; i < n_in && n < 64; ++i) {
+    for (i = 0; i < n_in; ++i) {
         kops_rect cl;
         if (!kops_clip_rect(fb_w, fb_h, &in[i], &cl)) {
             continue;
         }
-        tmp[n] = cl;
-        clipped_in[n] = cl;
         raw_px += (size_t)cl.w * (size_t)cl.h;
-        n++;
+        if (n < KOPS_COAL_CAP) {
+            tmp[n] = cl;
+            if (!overflowed_raw) {
+                clipped_in[n] = cl;
+                n_raw = n + 1;
+            }
+            n++;
+        } else {
+            /* Fold overflow rect into the existing bucket with lowest dead-pixel bloat
+             * so no dirty pixel is ever dropped. */
+            int32_t best_k = 0;
+            int64_t best_b = INT64_MAX;
+            int32_t k;
+            overflowed_raw = true;
+            for (k = 0; k < n; ++k) {
+                const int64_t b = kops_rect_merge_bloat(&tmp[k], &cl);
+                if (b < best_b) {
+                    best_b = b;
+                    best_k = k;
+                    if (b <= 0) {
+                        break;
+                    }
+                }
+            }
+            tmp[best_k] = kops_rect_union_pair(&tmp[best_k], &cl);
+        }
     }
-    n_raw = n;
     if (n == 0) {
         return 0;
     }
@@ -399,22 +482,10 @@ int32_t kops_coalesce_rects(int32_t fb_w, int32_t fb_h,
     } while (merged && n > 1);
 
     if (n > max_out) {
-        kops_rect u = tmp[0];
-        for (i = 1; i < n; ++i) {
-            const int32_t x0 = kops_min32(u.x, tmp[i].x);
-            const int32_t y0 = kops_min32(u.y, tmp[i].y);
-            const int32_t x1 = kops_max32(u.x + u.w, tmp[i].x + tmp[i].w);
-            const int32_t y1 = kops_max32(u.y + u.h, tmp[i].y + tmp[i].h);
-            u.x = x0;
-            u.y = y0;
-            u.w = x1 - x0;
-            u.h = y1 - y0;
-        }
-        tmp[0] = u;
-        n = 1;
+        kops_cluster_min_bloat(tmp, &n, max_out);
     }
 
-    if (max_bloat_px > 0 && n < n_raw && n_raw <= max_out) {
+    if (max_bloat_px > 0 && !overflowed_raw && n < n_raw && n_raw <= max_out) {
         size_t coal_px = 0;
         for (i = 0; i < n; ++i) {
             coal_px += (size_t)tmp[i].w * (size_t)tmp[i].h;
@@ -433,7 +504,17 @@ int32_t kops_coalesce_rects(int32_t fb_w, int32_t fb_h,
     return n;
 }
 
-uint64_t kops_fast_hash64(const uint8_t *data, size_t len)
+static bool kops_par_hash_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_PAR_HASH");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static uint64_t kops_fast_hash64_4lane(const uint8_t *data, size_t len)
 {
     uint64_t h0 = 0xcbf29ce484222325ULL;
     uint64_t h1 = 0x9e3779b97f4a7c15ULL;
@@ -441,9 +522,6 @@ uint64_t kops_fast_hash64(const uint8_t *data, size_t len)
     uint64_t h3 = 0x94d049bb133111ebULL;
     size_t i = 0;
 
-    if (!data || len == 0) {
-        return h0;
-    }
     for (; i + 32u <= len; i += 32u) {
         uint64_t w0, w1, w2, w3;
         memcpy(&w0, data + i, 8);
@@ -466,6 +544,112 @@ uint64_t kops_fast_hash64(const uint8_t *data, size_t len)
     h0 *= 0xff51afd7ed558ccdULL;
     h0 ^= h0 >> 33;
     return h0;
+}
+
+static uint64_t kops_fast_hash64_8lane(const uint8_t *data, size_t len)
+{
+    uint64_t h0 = 0xcbf29ce484222325ULL;
+    uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h2 = 0x517cc1b727220a95ULL;
+    uint64_t h3 = 0x94d049bb133111ebULL;
+    uint64_t h4 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h5 = 0xff51afd7ed558ccdULL;
+    uint64_t h6 = 0xc4ceb9fe1a85ec53ULL;
+    uint64_t h7 = 0x2545f4914f6cdd1dULL;
+    size_t i = 0;
+
+    for (; i + 64u <= len; i += 64u) {
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, data + i, 8);
+        memcpy(&w1, data + i + 8, 8);
+        memcpy(&w2, data + i + 16, 8);
+        memcpy(&w3, data + i + 24, 8);
+        memcpy(&w4, data + i + 32, 8);
+        memcpy(&w5, data + i + 40, 8);
+        memcpy(&w6, data + i + 48, 8);
+        memcpy(&w7, data + i + 56, 8);
+        h0 = (h0 ^ w0) * 0x100000001b3ULL;
+        h1 = (h1 ^ w1) * 0x100000001b3ULL;
+        h2 = (h2 ^ w2) * 0x100000001b3ULL;
+        h3 = (h3 ^ w3) * 0x100000001b3ULL;
+        h4 = (h4 ^ w4) * 0x100000001b3ULL;
+        h5 = (h5 ^ w5) * 0x100000001b3ULL;
+        h6 = (h6 ^ w6) * 0x100000001b3ULL;
+        h7 = (h7 ^ w7) * 0x100000001b3ULL;
+    }
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        h0 = (h0 ^ w) * 0x100000001b3ULL;
+    }
+    h0 ^= h1 * 0x9e3779b97f4a7c15ULL;
+    h0 ^= h2 * 0xbf58476d1ce4e5b9ULL;
+    h0 ^= h3 * 0x94d049bb133111ebULL;
+    h0 ^= h4 * 0xff51afd7ed558ccdULL;
+    h0 ^= h5 * 0xc4ceb9fe1a85ec53ULL;
+    h0 ^= h6 * 0x517cc1b727220a95ULL;
+    h0 ^= h7 * 0x2545f4914f6cdd1dULL;
+    for (; i < len; ++i) {
+        h0 ^= (uint64_t)data[i];
+        h0 *= 0x100000001b3ULL;
+    }
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdULL;
+    h0 ^= h0 >> 33;
+    return h0;
+}
+
+typedef struct kops_par_hash_ctx {
+    const uint8_t *data;
+    size_t len;
+    size_t chunk;
+    size_t n_slices;
+    uint64_t hashes[8];
+} kops_par_hash_ctx;
+
+static void kops_par_hash_worker(void *arg, size_t idx)
+{
+    kops_par_hash_ctx *c = (kops_par_hash_ctx *)arg;
+    const size_t start = idx * c->chunk;
+    size_t end;
+    if (start >= c->len) {
+        c->hashes[idx] = 0xcbf29ce484222325ULL;
+        return;
+    }
+    end = (idx + 1u == c->n_slices) ? c->len : (start + c->chunk);
+    if (end > c->len) {
+        end = c->len;
+    }
+    c->hashes[idx] = kops_fast_hash64_8lane(c->data + start, end - start);
+}
+
+uint64_t kops_fast_hash64(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0) {
+        return 0xcbf29ce484222325ULL;
+    }
+    if (!kops_par_hash_enabled()) {
+        return kops_fast_hash64_4lane(data, len);
+    }
+    if (len >= (size_t)512 * 1024u) {
+        kops_par_hash_ctx ctx;
+        size_t s;
+        uint64_t acc = 0xcbf29ce484222325ULL ^ (uint64_t)len;
+        ctx.data = data;
+        ctx.len = len;
+        ctx.n_slices = (len >= (size_t)1536 * 1024u) ? 6u : 4u;
+        ctx.chunk = ((len / ctx.n_slices) + 63u) & ~(size_t)63u;
+        kops_parallel_for(ctx.n_slices, kops_par_hash_worker, &ctx);
+        for (s = 0; s < ctx.n_slices; ++s) {
+            acc = (acc ^ ctx.hashes[s]) * 0x100000001b3ULL;
+            acc ^= acc >> 31;
+        }
+        acc ^= acc >> 33;
+        acc *= 0xff51afd7ed558ccdULL;
+        acc ^= acc >> 33;
+        return acc;
+    }
+    return kops_fast_hash64_8lane(data, len);
 }
 
 bool kops_pack_rect(const uint8_t *fb, int32_t fb_w, int32_t fb_h, int32_t bpp,
@@ -670,23 +854,26 @@ static void kops_par_rgb_diff_worker(void *arg, size_t widx)
 
 static kops_diff_outcome kops_collect_spans_to_rects(const uint32_t *all_spans,
                                                      const int32_t *band_counts,
-                                                     int32_t fb_w, int32_t fb_h,
+                                                     int32_t reg_w, int32_t reg_h,
+                                                     int32_t roi_x, int32_t roi_y,
+                                                     int32_t cov_fb_w, int32_t cov_fb_h,
                                                      int32_t tile, int32_t tiles_x, int32_t num_bands,
                                                      float cover_limit,
                                                      kops_rect *rects_out, int32_t max_rects,
                                                      int32_t *out_count, kops_rect *bbox_out)
 {
-    kops_rect acc[64];
+    enum { KOPS_ACC_CAP = 256 };
+    kops_rect acc[KOPS_ACC_CAP];
     int32_t n_acc = 0;
     bool overflow = false;
-    int32_t min_x = fb_w, min_y = fb_h, max_x = 0, max_y = 0;
+    int32_t min_x = reg_w, min_y = reg_h, max_x = 0, max_y = 0;
     size_t dirty_px = 0;
     int32_t b, tx_idx;
     kops_rect bbox;
 
     for (b = 0; b < num_bands; ++b) {
         const int32_t ty = b * tile;
-        const int32_t th = (ty + tile <= fb_h) ? tile : (fb_h - ty);
+        const int32_t th = (ty + tile <= reg_h) ? tile : (reg_h - ty);
         const uint32_t *tile_span = all_spans + (size_t)b * (size_t)tiles_x;
         int32_t run_x0 = -1, run_x1 = 0, run_y0 = th, run_y1 = 0;
         if (band_counts[b] == 0) {
@@ -730,14 +917,23 @@ static kops_diff_outcome kops_collect_spans_to_rects(const uint32_t *all_spans,
                         }
                     }
                     if (!extended) {
-                        if (n_acc < 64) {
+                        if (n_acc == KOPS_ACC_CAP) {
+                            /* Compact 256 -> <= 96 local clusters via min-bloat merge instead of
+                             * discarding sparsity and collapsing to a single giant bbox. */
+                            const int32_t gap = (tile >= 4) ? (tile / 2) : 2;
+                            const int32_t cn = kops_coalesce_rects(reg_w, reg_h, acc, n_acc, gap, 0u, acc, 96);
+                            if (cn > 0 && cn < KOPS_ACC_CAP) {
+                                n_acc = cn;
+                            } else {
+                                overflow = true;
+                            }
+                        }
+                        if (!overflow) {
                             acc[n_acc].x = run_x0;
                             acc[n_acc].y = ry0;
                             acc[n_acc].w = run_w;
                             acc[n_acc].h = rh;
                             n_acc++;
-                        } else {
-                            overflow = true;
                         }
                     }
                 }
@@ -756,8 +952,8 @@ static kops_diff_outcome kops_collect_spans_to_rects(const uint32_t *all_spans,
         return KOPS_DIFF_NONE;
     }
 
-    bbox.x = min_x;
-    bbox.y = min_y;
+    bbox.x = roi_x + min_x;
+    bbox.y = roi_y + min_y;
     bbox.w = max_x - min_x;
     bbox.h = max_y - min_y;
     if (bbox_out) {
@@ -765,7 +961,7 @@ static kops_diff_outcome kops_collect_spans_to_rects(const uint32_t *all_spans,
     }
 
     {
-        const double fb_area = (double)fb_w * (double)fb_h;
+        const double fb_area = (double)cov_fb_w * (double)cov_fb_h;
         const float cov = fb_area > 0.0 ? (float)((double)dirty_px / fb_area) : 1.0f;
         if (cov >= cover_limit) {
             if (rects_out && max_rects > 0) {
@@ -779,23 +975,36 @@ static kops_diff_outcome kops_collect_spans_to_rects(const uint32_t *all_spans,
     }
 
     if (rects_out && max_rects > 0) {
+        int32_t out_n = 0;
         if (overflow) {
             rects_out[0] = bbox;
-            if (out_count) { *out_count = 1; }
+            out_n = 1;
         } else if (n_acc > max_rects) {
-            const int32_t cn = kops_coalesce_rects(fb_w, fb_h, acc, n_acc, tile, 0u, rects_out, max_rects);
+            const int32_t gap = (tile >= 4) ? (tile / 2) : 2;
+            const int32_t cn = kops_coalesce_rects(reg_w, reg_h, acc, n_acc, gap, 0u, rects_out, max_rects);
             if (cn > 0) {
-                if (out_count) { *out_count = cn; }
+                int32_t i;
+                for (i = 0; i < cn; ++i) {
+                    rects_out[i].x += roi_x;
+                    rects_out[i].y += roi_y;
+                }
+                out_n = cn;
             } else {
                 rects_out[0] = bbox;
-                if (out_count) { *out_count = 1; }
+                out_n = 1;
             }
         } else {
             int32_t i;
             for (i = 0; i < n_acc; ++i) {
-                rects_out[i] = acc[i];
+                rects_out[i].x = acc[i].x + roi_x;
+                rects_out[i].y = acc[i].y + roi_y;
+                rects_out[i].w = acc[i].w;
+                rects_out[i].h = acc[i].h;
             }
-            if (out_count) { *out_count = n_acc; }
+            out_n = n_acc;
+        }
+        if (out_count) {
+            *out_count = out_n;
         }
     }
     return KOPS_DIFF_RECT;
@@ -865,7 +1074,8 @@ kops_diff_outcome kops_tile_diff_rects(const uint8_t *prev, const uint8_t *curr,
         }
     }
 
-    res = kops_collect_spans_to_rects(all_spans, band_counts, fb_w, fb_h, tile, tiles_x, num_bands,
+    res = kops_collect_spans_to_rects(all_spans, band_counts, fb_w, fb_h, 0, 0, fb_w, fb_h,
+                                      tile, tiles_x, num_bands,
                                       cover_limit, rects_out, max_rects, out_count, bbox_out);
     if (band_counts != stack_counts) { free(band_counts); }
     if (all_spans != stack_spans) { free(all_spans); }
@@ -895,12 +1105,11 @@ static inline void kops_neon_diff_span16(uint8x16_t diff, int32_t base_x,
 #endif
 
 static int32_t kops_convert_and_diff_band_xrgb(const uint8_t *src_pixels, int32_t src_pitch,
-                                               uint8_t *scratch_rgb, bool use_rgba,
-                                               int32_t fb_w, int32_t tile, int32_t tiles_x,
+                                               uint8_t *scratch_rgb, size_t dst_stride, bool use_rgba,
+                                               int32_t reg_w, int32_t tile, int32_t tiles_x,
                                                int32_t ty, int32_t th, uint32_t *tile_spans)
 {
     const int32_t bpp = use_rgba ? 4 : 3;
-    const size_t dst_stride = (size_t)fb_w * (size_t)bpp;
     uint8_t t_sy0[512], t_sy1[512], t_sx0[512], t_sx1[512];
     int32_t tx_idx, ry;
     int32_t dirty_count = 0;
@@ -908,7 +1117,7 @@ static int32_t kops_convert_and_diff_band_xrgb(const uint8_t *src_pixels, int32_
     if (tiles_x <= 512) {
         for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
             const int32_t tx = tx_idx * tile;
-            const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
+            const int32_t tw = (tx + tile <= reg_w) ? tile : (reg_w - tx);
             t_sy0[tx_idx] = (uint8_t)th;
             t_sy1[tx_idx] = 0u;
             t_sx0[tx_idx] = (uint8_t)tw;
@@ -923,7 +1132,7 @@ static int32_t kops_convert_and_diff_band_xrgb(const uint8_t *src_pixels, int32_
 
             for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
                 const int32_t tx = tx_idx * tile;
-                const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
+                const int32_t tw = (tx + tile <= reg_w) ? tile : (reg_w - tx);
                 const uint8_t *srow = sline + (size_t)tx * 4u;
                 uint8_t *drow = dline + (size_t)tx * (size_t)bpp;
                 int32_t x = 0;
@@ -1053,7 +1262,7 @@ static int32_t kops_convert_and_diff_band_xrgb(const uint8_t *src_pixels, int32_
     /* Rare wide FB (> 512 tiles across): scalar tile-major fallback */
     for (tx_idx = 0; tx_idx < tiles_x; ++tx_idx) {
         const int32_t tx = tx_idx * tile;
-        const int32_t tw = (tx + tile <= fb_w) ? tile : (fb_w - tx);
+        const int32_t tw = (tx + tile <= reg_w) ? tile : (reg_w - tx);
         int32_t sy0 = th, sy1 = 0, sx0 = tw, sx1 = 0;
         for (ry = 0; ry < th; ++ry) {
             const uint8_t *srow = src_pixels + (size_t)(ty + ry) * (size_t)src_pitch + (size_t)tx * 4u;
@@ -1104,8 +1313,9 @@ typedef struct kops_par_xrgb_ctx {
     const uint8_t *src_pixels;
     int32_t src_pitch;
     uint8_t *scratch_rgb;
+    size_t dst_stride;
     bool use_rgba;
-    int32_t fb_w, fb_h, tile, tiles_x, num_bands, n_workers;
+    int32_t reg_w, reg_h, tile, tiles_x, num_bands, n_workers;
     uint32_t *all_spans;
     int32_t *band_counts;
 } kops_par_xrgb_ctx;
@@ -1118,20 +1328,21 @@ static void kops_par_xrgb_worker(void *arg, size_t widx)
     int32_t b;
     for (b = b0; b < b1; ++b) {
         const int32_t ty = b * ctx->tile;
-        const int32_t th = (ty + ctx->tile <= ctx->fb_h) ? ctx->tile : (ctx->fb_h - ty);
+        const int32_t th = (ty + ctx->tile <= ctx->reg_h) ? ctx->tile : (ctx->reg_h - ty);
         ctx->band_counts[b] = kops_convert_and_diff_band_xrgb(
-            ctx->src_pixels, ctx->src_pitch, ctx->scratch_rgb, ctx->use_rgba,
-            ctx->fb_w, ctx->tile, ctx->tiles_x, ty, th,
+            ctx->src_pixels, ctx->src_pitch, ctx->scratch_rgb, ctx->dst_stride, ctx->use_rgba,
+            ctx->reg_w, ctx->tile, ctx->tiles_x, ty, th,
             ctx->all_spans + (size_t)b * (size_t)ctx->tiles_x);
     }
 }
 
-kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t src_pitch,
-                                             uint8_t *scratch_rgb,
-                                             int32_t fb_w, int32_t fb_h, bool use_rgba,
-                                             int32_t tile, float cover_limit,
-                                             kops_rect *rects_out, int32_t max_rects,
-                                             int32_t *out_count, kops_rect *bbox_out)
+kops_diff_outcome kops_convert_xrgb_and_diff_roi(const uint8_t *src_pixels, int32_t src_pitch,
+                                                 uint8_t *scratch_rgb,
+                                                 int32_t fb_w, int32_t fb_h, bool use_rgba,
+                                                 const kops_rect *roi,
+                                                 int32_t tile, float cover_limit,
+                                                 kops_rect *rects_out, int32_t max_rects,
+                                                 int32_t *out_count, kops_rect *bbox_out)
 {
     uint32_t stack_spans[4096];
     int32_t stack_counts[256];
@@ -1139,16 +1350,38 @@ kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t 
     int32_t *band_counts = stack_counts;
     int32_t tiles_x, num_bands;
     size_t total_tiles;
+    kops_rect cl;
+    const int32_t bpp = use_rgba ? 4 : 3;
+    size_t dst_stride;
+    const uint8_t *src_base;
+    uint8_t *dst_base;
     kops_diff_outcome res;
 
     if (out_count) { *out_count = 0; }
     if (!src_pixels || !scratch_rgb || fb_w <= 0 || fb_h <= 0 || src_pitch < fb_w * 4 || tile <= 0) {
         return KOPS_DIFF_FULL;
     }
+    if (roi) {
+        if (!kops_clip_rect(fb_w, fb_h, roi, &cl)) {
+            if (bbox_out) {
+                bbox_out->x = bbox_out->y = bbox_out->w = bbox_out->h = 0;
+            }
+            return KOPS_DIFF_NONE;
+        }
+    } else {
+        cl.x = 0;
+        cl.y = 0;
+        cl.w = fb_w;
+        cl.h = fb_h;
+    }
     if (tile > 128) { tile = 128; }
 
-    tiles_x = (fb_w + tile - 1) / tile;
-    num_bands = (fb_h + tile - 1) / tile;
+    dst_stride = (size_t)fb_w * (size_t)bpp;
+    src_base = src_pixels + (size_t)cl.y * (size_t)src_pitch + (size_t)cl.x * 4u;
+    dst_base = scratch_rgb + (size_t)cl.y * dst_stride + (size_t)cl.x * (size_t)bpp;
+
+    tiles_x = (cl.w + tile - 1) / tile;
+    num_bands = (cl.h + tile - 1) / tile;
     total_tiles = (size_t)num_bands * (size_t)tiles_x;
     if (total_tiles > 4096u) {
         all_spans = (uint32_t *)malloc(total_tiles * sizeof(uint32_t));
@@ -1162,18 +1395,19 @@ kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t 
         }
     }
 
-    if ((size_t)fb_w * (size_t)fb_h >= (size_t)640 * 480 && num_bands >= 4) {
+    if ((size_t)cl.w * (size_t)cl.h >= (size_t)640 * 480 && num_bands >= 4) {
         kops_par_xrgb_ctx ctx;
-        ctx.src_pixels = src_pixels;
+        ctx.src_pixels = src_base;
         ctx.src_pitch = src_pitch;
-        ctx.scratch_rgb = scratch_rgb;
+        ctx.scratch_rgb = dst_base;
+        ctx.dst_stride = dst_stride;
         ctx.use_rgba = use_rgba;
-        ctx.fb_w = fb_w;
-        ctx.fb_h = fb_h;
+        ctx.reg_w = cl.w;
+        ctx.reg_h = cl.h;
         ctx.tile = tile;
         ctx.tiles_x = tiles_x;
         ctx.num_bands = num_bands;
-        ctx.n_workers = ((size_t)fb_w * (size_t)fb_h >= (size_t)1280 * 720 && num_bands >= 6) ? 6 : 4;
+        ctx.n_workers = ((size_t)cl.w * (size_t)cl.h >= (size_t)1280 * 720 && num_bands >= 6) ? 6 : 4;
         ctx.all_spans = all_spans;
         ctx.band_counts = band_counts;
         kops_parallel_for((size_t)ctx.n_workers, kops_par_xrgb_worker, &ctx);
@@ -1181,16 +1415,30 @@ kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t 
         int32_t b;
         for (b = 0; b < num_bands; ++b) {
             const int32_t ty = b * tile;
-            const int32_t th = (ty + tile <= fb_h) ? tile : (fb_h - ty);
+            const int32_t th = (ty + tile <= cl.h) ? tile : (cl.h - ty);
             band_counts[b] = kops_convert_and_diff_band_xrgb(
-                src_pixels, src_pitch, scratch_rgb, use_rgba, fb_w, tile, tiles_x, ty, th,
+                src_base, src_pitch, dst_base, dst_stride, use_rgba, cl.w, tile, tiles_x, ty, th,
                 all_spans + (size_t)b * (size_t)tiles_x);
         }
     }
 
-    res = kops_collect_spans_to_rects(all_spans, band_counts, fb_w, fb_h, tile, tiles_x, num_bands,
+    res = kops_collect_spans_to_rects(all_spans, band_counts, cl.w, cl.h, cl.x, cl.y, fb_w, fb_h,
+                                      tile, tiles_x, num_bands,
                                       cover_limit, rects_out, max_rects, out_count, bbox_out);
     if (band_counts != stack_counts) { free(band_counts); }
     if (all_spans != stack_spans) { free(all_spans); }
     return res;
+}
+
+kops_diff_outcome kops_convert_xrgb_and_diff(const uint8_t *src_pixels, int32_t src_pitch,
+                                             uint8_t *scratch_rgb,
+                                             int32_t fb_w, int32_t fb_h, bool use_rgba,
+                                             int32_t tile, float cover_limit,
+                                             kops_rect *rects_out, int32_t max_rects,
+                                             int32_t *out_count, kops_rect *bbox_out)
+{
+    return kops_convert_xrgb_and_diff_roi(src_pixels, src_pitch, scratch_rgb,
+                                          fb_w, fb_h, use_rgba, NULL,
+                                          tile, cover_limit, rects_out, max_rects,
+                                          out_count, bbox_out);
 }

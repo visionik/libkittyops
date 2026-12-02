@@ -31,17 +31,19 @@ size_t kops_base64_encoded_len(size_t raw_len)
     return ((raw_len + 2u) / 3u) * 4u;
 }
 
-size_t kops_base64_encode(const uint8_t *src, size_t len, char *dst, size_t dst_cap)
+static bool kops_par_b64_enabled(void)
 {
-    const size_t need = kops_base64_encoded_len(len);
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_PAR_B64");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static size_t kops_base64_encode_core(const uint8_t *src, size_t len, char *dst)
+{
     size_t i = 0, o = 0;
-    if (!dst || dst_cap < need) {
-        return 0;
-    }
-    if (!src || len == 0) {
-        if (dst_cap > 0) { dst[0] = '\0'; }
-        return 0;
-    }
 #ifdef KOPS_HAVE_NEON64
     if (len >= 48u && !kops_b64_force_scalar()) {
         uint8x16x4_t tbl;
@@ -89,6 +91,82 @@ size_t kops_base64_encode(const uint8_t *src, size_t len, char *dst, size_t dst_
         dst[o + 3] = '=';
         o += 4u;
     }
+    return o;
+}
+
+typedef struct kops_par_b64_ctx {
+    const uint8_t *src;
+    char *dst;
+    size_t len;
+    size_t chunk_raw;
+    size_t n_slices;
+} kops_par_b64_ctx;
+
+static void kops_par_b64_worker(void *arg, size_t idx)
+{
+    const kops_par_b64_ctx *c = (const kops_par_b64_ctx *)arg;
+    const size_t s0 = idx * c->chunk_raw;
+    size_t s1;
+    if (s0 >= c->len) {
+        return;
+    }
+    s1 = (idx + 1u == c->n_slices) ? c->len : (s0 + c->chunk_raw);
+    if (s1 > c->len) {
+        s1 = c->len;
+    }
+    kops_base64_encode_core(c->src + s0, s1 - s0, c->dst + (s0 / 3u) * 4u);
+}
+
+size_t kops_base64_encode_serial(const uint8_t *src, size_t len, char *dst, size_t dst_cap)
+{
+    const size_t need = kops_base64_encoded_len(len);
+    size_t o;
+    if (!dst || dst_cap < need) {
+        return 0;
+    }
+    if (!src || len == 0) {
+        if (dst_cap > 0) { dst[0] = '\0'; }
+        return 0;
+    }
+    o = kops_base64_encode_core(src, len, dst);
+    if (o < dst_cap) {
+        dst[o] = '\0';
+    }
+    return o;
+}
+
+size_t kops_base64_encode(const uint8_t *src, size_t len, char *dst, size_t dst_cap)
+{
+    const size_t need = kops_base64_encoded_len(len);
+    size_t o;
+    if (!dst || dst_cap < need) {
+        return 0;
+    }
+    if (!src || len == 0) {
+        if (dst_cap > 0) { dst[0] = '\0'; }
+        return 0;
+    }
+    if (kops_par_b64_enabled() && len >= (size_t)448 * 1024u) {
+        kops_par_b64_ctx ctx;
+        const size_t n_slices = (len >= (size_t)1024 * 1024u) ? 6u : 4u;
+        size_t chunk_raw = ((len / n_slices) / 48u) * 48u;
+        if (chunk_raw < 48u) {
+            chunk_raw = ((len / n_slices) / 3u) * 3u;
+        }
+        if (chunk_raw > 0) {
+            ctx.src = src;
+            ctx.dst = dst;
+            ctx.len = len;
+            ctx.chunk_raw = chunk_raw;
+            ctx.n_slices = n_slices;
+            kops_parallel_for(n_slices, kops_par_b64_worker, &ctx);
+            if (need < dst_cap) {
+                dst[need] = '\0';
+            }
+            return need;
+        }
+    }
+    o = kops_base64_encode_core(src, len, dst);
     if (o < dst_cap) {
         dst[o] = '\0';
     }
@@ -387,36 +465,145 @@ size_t kops_format_delete_placement_apc(char *dst, size_t dst_cap,
     return (n > 0 && (size_t)n < dst_cap) ? (size_t)n : 0u;
 }
 
+static bool kops_tmux_force_scalar(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("KOPS_SCALAR_TMUX");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
 size_t kops_wrap_tmux_dcs(const char *apc, size_t apc_len, char *dst, size_t dst_cap)
 {
-    size_t i, o = 0;
-    size_t esc_count = 0;
+    size_t i = 0, o = 0;
     if (!apc || apc_len == 0 || !dst) {
         return 0;
     }
-    for (i = 0; i < apc_len; ++i) {
-        if ((unsigned char)apc[i] == 0x1bu) {
-            esc_count++;
+    if (kops_tmux_force_scalar()) {
+        size_t esc_count = 0;
+        for (i = 0; i < apc_len; ++i) {
+            if ((unsigned char)apc[i] == 0x1bu) {
+                esc_count++;
+            }
         }
+        /* "\x1bPtmux;" (7) + apc_len + esc_count + "\x1b\\" (2) */
+        if (dst_cap < 9u + apc_len + esc_count) {
+            return 0;
+        }
+        memcpy(dst + o, "\x1bPtmux;", 7u);
+        o += 7u;
+        for (i = 0; i < apc_len; ++i) {
+            if ((unsigned char)apc[i] == 0x1bu) {
+                dst[o++] = '\x1b';
+            }
+            dst[o++] = apc[i];
+        }
+        dst[o++] = '\x1b';
+        dst[o++] = '\\';
+        if (o < dst_cap) {
+            dst[o] = '\0';
+        }
+        return o;
     }
-    /* "\x1bPtmux;" (7) + apc_len + esc_count + "\x1b\\" (2) */
-    if (dst_cap < 9u + apc_len + esc_count) {
+
+    /* Minimum output is 7 ("\x1bPtmux;") + apc_len + 2 ("\x1b\\"). */
+    if (dst_cap < 9u + apc_len) {
         return 0;
     }
-    memcpy(dst + o, "\x1bPtmux;", 7u);
-    o += 7u;
-    for (i = 0; i < apc_len; ++i) {
-        if ((unsigned char)apc[i] == 0x1bu) {
-            dst[o++] = '\x1b';
+    {
+        const size_t limit = dst_cap - 2u;
+        const uint8_t *src = (const uint8_t *)apc;
+        uint8_t *out = (uint8_t *)dst;
+        memcpy(out, "\x1bPtmux;", 7u);
+        o = 7u;
+
+#ifdef KOPS_HAVE_NEON64
+        {
+            const uint8x16_t v_esc = vdupq_n_u8(0x1bu);
+            while (i + 32u <= apc_len) {
+                const uint8x16_t v0 = vld1q_u8(src + i);
+                const uint8x16_t v1 = vld1q_u8(src + i + 16u);
+                const uint8x16_t eq = vorrq_u8(vceqq_u8(v0, v_esc), vceqq_u8(v1, v_esc));
+                if (vmaxvq_u32(vreinterpretq_u32_u8(eq)) == 0u) {
+                    if (o + 32u > limit) {
+                        return 0;
+                    }
+                    vst1q_u8(out + o, v0);
+                    vst1q_u8(out + o + 16u, v1);
+                    i += 32u;
+                    o += 32u;
+                } else {
+                    const size_t chunk_end = i + 32u;
+                    for (; i < chunk_end; ++i) {
+                        const uint8_t c = src[i];
+                        if (c == 0x1bu) {
+                            if (o + 2u > limit) {
+                                return 0;
+                            }
+                            out[o++] = 0x1bu;
+                            out[o++] = 0x1bu;
+                        } else {
+                            if (o + 1u > limit) {
+                                return 0;
+                            }
+                            out[o++] = c;
+                        }
+                    }
+                }
+            }
         }
-        dst[o++] = apc[i];
+#else
+        while (i < apc_len) {
+            const uint8_t *esc = (const uint8_t *)memchr(src + i, 0x1bu, apc_len - i);
+            if (!esc) {
+                const size_t run = apc_len - i;
+                if (o + run > limit) {
+                    return 0;
+                }
+                memcpy(out + o, src + i, run);
+                o += run;
+                i = apc_len;
+                break;
+            }
+            {
+                const size_t run = (size_t)(esc - (src + i));
+                if (o + run + 2u > limit) {
+                    return 0;
+                }
+                if (run > 0) {
+                    memcpy(out + o, src + i, run);
+                    o += run;
+                }
+                out[o++] = 0x1bu;
+                out[o++] = 0x1bu;
+                i += run + 1u;
+            }
+        }
+#endif
+        for (; i < apc_len; ++i) {
+            const uint8_t c = src[i];
+            if (c == 0x1bu) {
+                if (o + 2u > limit) {
+                    return 0;
+                }
+                out[o++] = 0x1bu;
+                out[o++] = 0x1bu;
+            } else {
+                if (o + 1u > limit) {
+                    return 0;
+                }
+                out[o++] = c;
+            }
+        }
+        out[o++] = 0x1bu;
+        out[o++] = '\\';
+        if (o < dst_cap) {
+            out[o] = '\0';
+        }
+        return o;
     }
-    dst[o++] = '\x1b';
-    dst[o++] = '\\';
-    if (o < dst_cap) {
-        dst[o] = '\0';
-    }
-    return o;
 }
 
 static size_t kops_format_named_transmit(char *dst, size_t dst_cap,

@@ -592,8 +592,11 @@ bool kops_encode_frame(kops_encoder *enc,
                 const kops_rect *sroi = use_roi ? &bbox : NULL;
                 const kops_rect full_box = { 0, 0, fb_w, fb_h };
                 const kops_rect shift_box = sroi ? *sroi : full_box;
+                const int32_t max_strips = (getenv("KOPS_INPLACE_MAX_STRIPS") && atoi(getenv("KOPS_INPLACE_MAX_STRIPS")) > 0)
+                                               ? atoi(getenv("KOPS_INPLACE_MAX_STRIPS"))
+                                               : 2200;
                 const int32_t n_strips = inplace_ok ? kops_inplace_scroll_strip_count(&shift_box, sdx, sdy) : 0;
-                const bool inplace_feasible = inplace_ok && n_strips > 0 && n_strips <= 480;
+                const bool inplace_feasible = inplace_ok && n_strips > 0 && n_strips <= max_strips;
                 const uint64_t sd0 = kops_now_ns();
                 const kops_diff_outcome sdiff = (two_frame_ok || inplace_feasible)
                     ? kops_diff_shifted_rects_roi(prev_fb, curr_fb, fb_w, fb_h, bpp, sroi, sdx, sdy, tile, 0.90f,
@@ -680,7 +683,8 @@ bool kops_encode_frame(kops_encoder *enc,
                                 }
                                 if (!kops_append_multi_rect_edit(enc, image_id, dst_f,
                                                                  curr_fb, fb_w, fb_h, bpp,
-                                                                 use_r, cn, caps.frame_edit_zlib, chunk,
+                                                                 use_r, cn, caps.frame_edit_zlib,
+                                                                 !caps.tmux_passthrough, chunk,
                                                                  &st.raw_bytes, &st.compressed_bytes,
                                                                  &st.compress_ns, &st.encode_ns)) {
                                     return false;
@@ -744,6 +748,22 @@ bool kops_encode_frame(kops_encoder *enc,
         cov = (float)((double)total_px / ((double)fb_w * (double)fb_h));
 
         if (cov >= caps.af_max_coverage || (caps.af_max_pixels > 0 && total_px > caps.af_max_pixels)) {
+            /* Already-placed full-frame update on hosts with compressed a=f:
+             * use zero-copy multi-band parallel libdeflate a=f + parallel NEON Base64. */
+            if (caps.frame_edit && caps.frame_edit_zlib &&
+                !caps.shm && !caps.temp_file && !caps.tmux_passthrough && !caps.deletes_before_replace) {
+                const kops_rect full_box = { 0, 0, fb_w, fb_h };
+                if (kops_append_rect_bands(enc, image_id, enc->active_frame,
+                                           curr_fb, fb_w, fb_h, bpp,
+                                           &full_box, chunk,
+                                           &st.raw_bytes, &st.compressed_bytes,
+                                           &st.compress_ns, &st.encode_ns)) {
+                    st.rect_count = 1;
+                    st.wire_bytes = enc->out_len;
+                    st.mode = KOPS_MODE_AF_MULTI;
+                    goto done;
+                }
+            }
             if (!kops_encode_full_frame(enc, image_id, curr_fb, fb_w, fb_h, bpp, &caps, &st)) {
                 return false;
             }
@@ -765,7 +785,8 @@ bool kops_encode_frame(kops_encoder *enc,
 
         if (!kops_append_multi_rect_edit(enc, image_id, enc->active_frame,
                                          curr_fb, fb_w, fb_h, bpp,
-                                         use_r, use_n, caps.frame_edit_zlib, chunk,
+                                         use_r, use_n, caps.frame_edit_zlib,
+                                         !caps.tmux_passthrough, chunk,
                                          &st.raw_bytes, &st.compressed_bytes,
                                          &st.compress_ns, &st.encode_ns)) {
             return false;

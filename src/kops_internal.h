@@ -141,6 +141,8 @@ bool kops_out_append(kops_encoder *enc, const void *data, size_t len);
 bool kops_out_wrap_tmux(kops_encoder *enc);
 
 /* Internal APC builders writing into enc->out_buf */
+size_t kops_base64_encode_serial(const uint8_t *src, size_t len, char *dst, size_t dst_cap);
+
 bool kops_append_apc_chunked(kops_encoder *enc,
                              const char *first_hdr,
                              const char *cont_hdr,
@@ -158,8 +160,15 @@ bool kops_append_multi_rect_edit(kops_encoder *enc,
                                  uint32_t image_id, uint32_t frame_num,
                                  const uint8_t *fb, int32_t fb_w, int32_t fb_h, int32_t bpp,
                                  const kops_rect *rects, int32_t n_rects,
-                                 bool use_zlib, size_t chunk_bytes,
+                                 bool use_zlib, bool allow_band_split, size_t chunk_bytes,
                                  size_t *out_raw_bytes, size_t *out_comp_bytes,
                                  uint64_t *out_comp_ns, uint64_t *out_enc_ns);
+
+bool kops_append_rect_bands(kops_encoder *enc,
+                            uint32_t image_id, uint32_t frame_num,
+                            const uint8_t *fb, int32_t fb_w, int32_t fb_h, int32_t bpp,
+                            const kops_rect *rect, size_t chunk_bytes,
+                            size_t *out_raw_bytes, size_t *out_comp_bytes,
+                            uint64_t *out_comp_ns, uint64_t *out_enc_ns);
 
 #endif /* KOPS_INTERNAL_H */
