@@ -1,12 +1,44 @@
 #include "kops_internal.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+typedef volatile long long kops_atomic_u64;
+static inline uint64_t kops_atomic_load_u64(const kops_atomic_u64 *p)
+{
+    return (uint64_t)_InterlockedCompareExchange64((kops_atomic_u64 *)p, 0, 0);
+}
+static inline void kops_atomic_store_u64(kops_atomic_u64 *p, uint64_t v)
+{
+    (void)_InterlockedExchange64(p, (long long)v);
+}
+#elif defined(__GNUC__) || defined(__clang__)
+typedef uint64_t kops_atomic_u64;
+static inline uint64_t kops_atomic_load_u64(const kops_atomic_u64 *p)
+{
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline void kops_atomic_store_u64(kops_atomic_u64 *p, uint64_t v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+#else
 #include <stdatomic.h>
+typedef atomic_uint_fast64_t kops_atomic_u64;
+static inline uint64_t kops_atomic_load_u64(const kops_atomic_u64 *p)
+{
+    return (uint64_t)atomic_load_explicit((kops_atomic_u64 *)p, memory_order_relaxed);
+}
+static inline void kops_atomic_store_u64(kops_atomic_u64 *p, uint64_t v)
+{
+    atomic_store_explicit(p, v, memory_order_relaxed);
+}
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define KOPS_SCROLL_NEON64 1
 #endif
 
-static atomic_uint_fast64_t g_kops_last_scroll_hint = 0;
-static atomic_uint_fast64_t g_kops_prev_scroll_hint = 0;
+static kops_atomic_u64 g_kops_last_scroll_hint = 0;
+static kops_atomic_u64 g_kops_prev_scroll_hint = 0;
 
 static bool kops_scroll_wide_hint_enabled(void)
 {
@@ -38,12 +70,12 @@ static inline void kops_hint_push(int32_t *dx_arr, int32_t *dy_arr, int32_t *n, 
 static inline void kops_hint_record(int32_t dx, int32_t dy)
 {
     const uint64_t packed = ((uint64_t)(uint32_t)dy << 32) | (uint64_t)(uint32_t)dx;
-    const uint64_t cur = atomic_load_explicit(&g_kops_last_scroll_hint, memory_order_relaxed);
+    const uint64_t cur = kops_atomic_load_u64(&g_kops_last_scroll_hint);
     if (cur != packed) {
         if (cur != 0u) {
-            atomic_store_explicit(&g_kops_prev_scroll_hint, cur, memory_order_relaxed);
+            kops_atomic_store_u64(&g_kops_prev_scroll_hint, cur);
         }
-        atomic_store_explicit(&g_kops_last_scroll_hint, packed, memory_order_relaxed);
+        kops_atomic_store_u64(&g_kops_last_scroll_hint, packed);
     }
 }
 
@@ -680,7 +712,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
 
     /* --- 0. Temporal scroll-hint fast path (~13 us on steady scrolling) --- */
     {
-        const uint64_t hint = atomic_load_explicit(&g_kops_last_scroll_hint, memory_order_relaxed);
+        const uint64_t hint = kops_atomic_load_u64(&g_kops_last_scroll_hint);
         const int32_t hdx = (int32_t)(uint32_t)(hint & 0xFFFFFFFFu);
         const int32_t hdy = (int32_t)(uint32_t)(hint >> 32);
         if (hdx != 0 || hdy != 0) {
@@ -694,7 +726,7 @@ bool kops_detect_scroll(const uint8_t *prev, const uint8_t *curr,
 
             kops_hint_push(tries_dx, tries_dy, &n_tries, 10, hdx, hdy);
             if (wide_hint) {
-                const uint64_t prev_hint = atomic_load_explicit(&g_kops_prev_scroll_hint, memory_order_relaxed);
+                const uint64_t prev_hint = kops_atomic_load_u64(&g_kops_prev_scroll_hint);
                 const int32_t pdx = (int32_t)(uint32_t)(prev_hint & 0xFFFFFFFFu);
                 const int32_t pdy = (int32_t)(uint32_t)(prev_hint >> 32);
                 kops_hint_push(tries_dx, tries_dy, &n_tries, 10, pdx, pdy);
